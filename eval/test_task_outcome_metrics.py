@@ -367,7 +367,8 @@ def load_evaluator_definitions():
     path = Path(__file__).with_name("main_cf.py")
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     names = {
-        "Args", "_resolve_input_modality", "_json_metadata_default", "eval_libero",
+        "Args", "_resolve_input_modality", "_resolve_model_name", "_resolve_policy_mode",
+        "_json_metadata_default", "eval_libero",
         "_write_outcome_summary", "_format_metric_rate", "_log_task_outcomes",
         "_condition_subject_token", "_get_conditions_for_task",
         "_get_gripper_contact_body_names", "_resolve_instance_root_body_name",
@@ -379,6 +380,7 @@ def load_evaluator_definitions():
     namespace = {
         "dataclasses": dataclasses, "logging": Mock(), "Dict": Dict, "Optional": Optional,
         "InputModality": Literal["language", "vision", "vision_language"],
+        "PolicyMode": Literal["normal", "cag_tf", "cag_va"],
         "pathlib": pathlib, "json": json, "os": os, "collections": collections, "np": np,
         "_task_metrics": load_metrics_module(),
         "LIBERO_DUMMY_ACTION": [0.0] * 6 + [-1.0], "LIBERO_ENV_RESOLUTION": 256,
@@ -520,6 +522,7 @@ class EvaluatorOutcomeIntegrationTest(unittest.TestCase):
             get_server_metadata=lambda: {
                 "input_modality": "language", "mask_language_tokens": False,
                 "mask_vision_tokens": True, "model_backend": "jax",
+                "model_type": "pi05",
             },
             infer=env.infer,
         )
@@ -551,7 +554,7 @@ class EvaluatorOutcomeIntegrationTest(unittest.TestCase):
                             namespace["eval_libero"](args)
                     else:
                         namespace["eval_libero"](args)
-                output = Path("rollouts/{}-language-timestamp".format(suite_name))
+                output = Path("rollouts/pi05/{}-language-timestamp".format(suite_name))
                 episodes = sorted(
                     [read_json(path) for path in (output / "trajectories").glob("*.json")],
                     key=lambda result: result["episode_index"],

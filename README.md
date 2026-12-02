@@ -81,8 +81,8 @@ as described below, evaluate the probe suite from the repository root:
 python eval/main_cf.py --args.task_suite_name libero-cf-probe --args.port 8000
 ```
 
-Rollouts are saved under `rollouts/libero_cf_probe-<timestamp>/`, or
-`rollouts/libero_cf_probe-<modality>-<timestamp>/` when the server reports a
+Rollouts are saved under `rollouts/<model>/libero_cf_probe-<timestamp>/`, or
+`rollouts/<model>/libero_cf_probe-<modality>-<timestamp>/` when the server reports a
 verified input modality. The new suite
 does not define new model normalization statistics; model-server normalization
 must still match its checkpoint and the source tasks (Object or Spatial).
@@ -240,11 +240,26 @@ Serve the policy:
 CUDA_VISIBLE_DEVICES=<ID> python serving/serve_openvla_oft.py \
     --model_path moojink/openvla-7b-oft-finetuned-libero-spatial-object-goal-10 \
     --task_suite_name <libero_suite> \
+    --policy_mode normal \
     --modality vision_language \
     --port <port>
 ```
 
 `<libero_suite>` selects the checkpoint's normalization statistics and must be the standard LIBERO suite that the CF suite is based on, such as `libero_spatial` for `libero_cf_spatial`.
+
+Use `--policy_mode` on this server to explicitly select the inference method:
+
+| `--policy_mode` | Behavior | Additional options |
+|---|---|---|
+| `normal` (default) | One ordinary policy prediction | `--modality` selects the input ablation |
+| `cag_tf` | Same model predicts with the original and empty instruction, then applies CAG | `--guidance_scale` (default `2.0`) |
+| `cag_va` | Conditioned model and a separate VA model predict, then apply CAG | `--unconditioned_model_path` and `--guidance_scale` |
+
+The unified CAG modes require `--modality vision_language` for the conditioned
+branch; the unconditioned branch receives an empty instruction. With the default
+`use_l1_regression=True`, CAG combines continuous actions and does not request
+logits. Discrete-action CAG obtains logits directly from the model. Ordinary
+inference calls the upstream action helper without a `return_logits` argument.
 
 The ordinary OpenVLA-OFT server **requires an explicit `--modality`**. There is
 no default: include it even for a baseline with both modalities present.
@@ -271,6 +286,7 @@ python eval/main_cf.py \
     --args.task_suite_name libero_cf_object \
     --args.port 8000 \
     --args.replan_steps 8 \
+    --args.expected_policy_mode normal \
     --args.expected_modality vision
 ```
 
@@ -283,9 +299,16 @@ state visibility in `run_config.json`. A mismatch with
 `--args.expected_modality` stops evaluation. Old servers without verifiable
 metadata can still run without that option, with an unknown modality.
 
-This mandatory option applies to `serve_openvla_oft.py`. The TF/VA CAG servers
-retain their separate dual-branch behavior and are not labeled as these
-single-policy ablations.
+The evaluator's optional `--args.expected_policy_mode normal|cag_tf|cag_va`
+checks the server's reported mode before creating outputs; it does not change
+the server's mode. Omit this check for older servers that do not report a mode.
+For CAG, use this option instead of `--args.expected_modality`: CAG records both
+branches in `server_metadata.branches` and has no single ablation modality.
+`run_config.json` records `policy_mode`; CAG experiment directories include
+`-cag_tf` or `-cag_va` before the timestamp, for example
+`rollouts/openvla_oft/libero_cf_object-cag_tf-<timestamp>/`.
+The existing `serve_openvla_oft_TF.py` and `serve_openvla_oft_VA.py` entrypoints
+remain available and now also report their CAG mode.
 
 #### Step 2: Run the benchmark
 
@@ -303,12 +326,29 @@ python eval/main_cf.py \
     --args.port <port>
 ```
 
-Rollouts are saved to `rollouts/<suite>-<timestamp>/`.
+Rollouts are saved to `rollouts/<model>/<suite>-<timestamp>/`, with
+`-<modality>` before the timestamp when the server reports a verified modality.
+The model directory defaults to the server's `model_type` (for example, `pi05`,
+`pi0`, or `openvla_oft`), or `unknown_model` if that field is unavailable.
+Use `--args.model_name pi05` to explicitly set the directory name, including
+when using an older server. This option only labels the output; the policy
+server determines which model is evaluated. For example:
+
+```bash
+python eval/main_cf.py \
+    --args.task_suite_name libero_cf_object \
+    --args.expected_modality language \
+    --args.model_name pi05 \
+    --args.port 8000
+```
+
+This saves all run artifacts under `rollouts/pi05/libero_cf_object-language-<timestamp>/`.
+The resolved model directory name is also recorded as `model_name` in `run_config.json`.
 
 To visualize rollouts, run:
 
 ```bash
-python eval/batch_visualize.py --rollouts_dir rollouts/<your_rollouts_dir>
+python eval/batch_visualize.py --rollouts_dir rollouts/<model>/<your_rollouts_dir>
 ```
 
 This generates per-task videos, end-effector trajectories, and gripper-close heatmaps.
@@ -356,7 +396,7 @@ python eval/main_cf.py \
     --args.host 127.0.0.1 \
     --args.port 8000 \
     --args.expected_modality language \
-    --args.num_trials_per_task 50 \
+    --args.num_trials_per_task 10 \
     --args.seed 7
 ```
 
@@ -404,9 +444,9 @@ trajectory JSON files include the modality, task ID, original/sent prompt, and
 action-step limit. The three result directories are:
 
 ```text
-rollouts/libero_cf_probe-language-<timestamp>/
-rollouts/libero_cf_probe-vision-<timestamp>/
-rollouts/libero_cf_probe-vision_language-<timestamp>/
+rollouts/<model>/libero_cf_probe-language-<timestamp>/
+rollouts/<model>/libero_cf_probe-vision-<timestamp>/
+rollouts/<model>/libero_cf_probe-vision_language-<timestamp>/
 ```
 
 For comparison, keep the checkpoint, episode count, environment seed, and
@@ -615,9 +655,11 @@ Serve the CAG policy in the **openvla-oft** environment. `<libero_suite>` is a s
 **TF version (training-free)**
 
 ```bash
-CUDA_VISIBLE_DEVICES=<ID> python serving/serve_openvla_oft_TF.py \
+CUDA_VISIBLE_DEVICES=<ID> python serving/serve_openvla_oft.py \
     --model_path moojink/openvla-7b-oft-finetuned-libero-spatial-object-goal-10 \
     --task_suite_name <libero_suite> \
+    --policy_mode cag_tf \
+    --modality vision_language \
     --guidance_scale 2.0 \
     --port <port>
 ```
@@ -627,10 +669,12 @@ CUDA_VISIBLE_DEVICES=<ID> python serving/serve_openvla_oft_TF.py \
 Download the VA model from [VLA-CF/openvla-oft-libero-VA](https://huggingface.co/VLA-CF/openvla-oft-libero-VA).
 
 ```bash
-CUDA_VISIBLE_DEVICES=<ID> python serving/serve_openvla_oft_VA.py \
-    --conditioned_model_path moojink/openvla-7b-oft-finetuned-libero-spatial-object-goal-10 \
+CUDA_VISIBLE_DEVICES=<ID> python serving/serve_openvla_oft.py \
+    --model_path moojink/openvla-7b-oft-finetuned-libero-spatial-object-goal-10 \
     --unconditioned_model_path /path/to/openvla-oft-libero-VA \
     --task_suite_name <libero_suite> \
+    --policy_mode cag_va \
+    --modality vision_language \
     --guidance_scale 2.0 \
     --port <port>
 ```
@@ -653,12 +697,58 @@ python eval/main_cf.py \
     --args.port <port>
 
 
-# OpenVLA-OFT
+# OpenVLA-OFT: use cag_va here when that is the server's policy_mode.
 python eval/main_cf.py \
     --args.task_suite_name <suite> \
     --args.port <port> \
+    --args.expected_policy_mode cag_tf \
     --args.replan_steps 8
 ```
+
+## Eval Test
+load PI 0.5 
+
+```bash
+
+# client
+source .venv/bin/activate
+export PYTHONPATH=$PYTHONPATH:$PWD
+export LIBERO_CONFIG_PATH=$PWD/.libero
+
+# Replace <suite> with one of: libero_cf_spatial, libero_cf_object, libero_cf_long,
+#   libero_cf_spatial_focused, libero_cf_ood
+python eval/main_cf.py \
+    --args.task_suite_name libero_cf_spatial \
+    --args.port 8000 \
+    --args.host 127.0.0.1 \
+    --args.num_trials_per_task 5 \
+    --args.seed 7
+
+# liber object cf
+python eval/main_cf.py \
+    --args.task_suite_name libero_cf_object \
+    --args.expected_modality vision \
+    --args.port 8000 \
+    --args.host 127.0.0.1 \
+    --args.num_trials_per_task 50 \
+    --args.seed 7
+
+
+
+#server
+
+# v & l
+CUDA_VISIBLE_DEVICES=0 XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/serve_policy.py --port 8000 --env LIBERO --modality vision_language policy:checkpoint --policy.config=pi05_libero --policy.dir=/home/sen/.cache/openpi/openpi-assets/checkpoints/pi05_libero
+
+# only v
+CUDA_VISIBLE_DEVICES=0 XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/serve_policy.py --port 8000 --env LIBERO --modality vision policy:checkpoint --policy.config=pi05_libero --policy
+.dir=/home/sen/.cache/openpi/openpi-assets/checkpoints/pi05_libero
+
+
+
+```
+
+
 
 ---
 

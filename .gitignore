@@ -27,3 +27,6 @@ rollouts_zip/
 .venv
 
 ccfa-workfiles
+openpi-cf/.venv
+
+*.log

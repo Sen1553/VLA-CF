@@ -23,7 +23,10 @@ def load_evaluator():
     # dependencies are supplied by the tests instead of importing a simulator.
     path = Path(__file__).with_name("main_cf.py")
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    names = {"Args", "_resolve_input_modality", "_json_metadata_default", "eval_libero"}
+    names = {
+        "Args", "_resolve_input_modality", "_resolve_model_name", "_resolve_policy_mode",
+        "_json_metadata_default", "eval_libero",
+    }
     tree.body = [node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names]
     namespace = {
         "dataclasses": dataclasses,
@@ -31,6 +34,7 @@ def load_evaluator():
         "Dict": Dict,
         "Optional": Optional,
         "InputModality": Literal["language", "vision", "vision_language"],
+        "PolicyMode": Literal["normal", "cag_tf", "cag_va"],
     }
     exec(compile(tree, str(path), "exec"), namespace)
     return namespace
@@ -42,6 +46,7 @@ def metadata(modality):
         "mask_language_tokens": modality == "vision",
         "mask_vision_tokens": modality == "language",
         "model_backend": "jax",
+        "model_type": "pi05",
         "training_config": "pi05_libero",
         "checkpoint": "/test/checkpoint",
         "sampling_num_steps": 10,
@@ -172,7 +177,7 @@ class ModalityContractTest(unittest.TestCase):
             with self.subTest(modality=mode, expected=mismatched_expectation), self.assertRaises(ValueError):
                 self.resolve(valid, mismatched_expectation)
 
-    def run_empty_suite(self, server_metadata, expected_modality):
+    def run_empty_suite(self, server_metadata, expected_modality, expected_policy_mode=None):
         namespace = self.namespace
         client = SimpleNamespace(get_server_metadata=lambda: server_metadata)
         suite = SimpleNamespace(name="libero_cf_probe", n_tasks=0, get_task_max_steps=lambda _: 220)
@@ -187,7 +192,10 @@ class ModalityContractTest(unittest.TestCase):
             "_setup_logging": Mock(),
             "_load_custom_conditions_db": lambda _: {},
         })
-        args = namespace["Args"](task_suite_name="libero-cf-probe", expected_modality=expected_modality)
+        args = namespace["Args"](
+            task_suite_name="libero-cf-probe", expected_modality=expected_modality,
+            expected_policy_mode=expected_policy_mode,
+        )
         namespace["eval_libero"](args)
 
     def test_fail_before_creating_rollout_outputs(self):
@@ -208,16 +216,86 @@ class ModalityContractTest(unittest.TestCase):
                 os.chdir(temporary_dir)
                 expected = metadata("language")
                 self.run_empty_suite(expected, "language")
-                path = Path("rollouts/libero_cf_probe-language-timestamp/run_config.json")
+                path = Path("rollouts/pi05/libero_cf_probe-language-timestamp/run_config.json")
                 recorded = json.loads(path.read_text(encoding="utf-8"))
                 self.assertEqual(recorded["server_metadata"], expected)
+                self.assertEqual(recorded["model_name"], "pi05")
                 self.assertEqual(recorded["input_modality"], "language")
                 self.assertEqual(recorded["args"]["expected_modality"], "language")
                 self.assertEqual(recorded["args"]["task_suite_name"], "libero_cf_probe")
                 with self.assertLogs(level="WARNING"):
                     self.run_empty_suite({}, None)
-                path = Path("rollouts/libero_cf_probe-timestamp/run_config.json")
-                self.assertIsNone(json.loads(path.read_text(encoding="utf-8"))["input_modality"])
+                path = Path("rollouts/unknown_model/libero_cf_probe-timestamp/run_config.json")
+                recorded = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(recorded["model_name"], "unknown_model")
+                self.assertIsNone(recorded["input_modality"])
+                self.assertIsNone(recorded["policy_mode"])
+            finally:
+                os.chdir(previous_dir)
+
+    def test_policy_mode_requires_explicit_server_evidence(self):
+        resolve = self.namespace["_resolve_policy_mode"]
+        for mode in ("normal", "cag_tf", "cag_va"):
+            with self.subTest(mode=mode):
+                self.assertEqual(resolve({"policy_mode": mode}, mode), mode)
+                self.assertEqual(resolve({"policy_mode": mode}, None), mode)
+                with self.assertRaises(ValueError):
+                    resolve({}, mode)
+        for legacy in ({}, None, openvla_metadata("vision_language")):
+            self.assertIsNone(resolve(legacy, None))
+        for invalid in ("", "cag", "other", True, []):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    resolve({"policy_mode": invalid}, None)
+                with self.assertRaises(ValueError):
+                    resolve({}, invalid)
+
+    def test_policy_mode_and_cag_modality_mismatches_precede_output_creation(self):
+        ordinary = {**openvla_metadata("vision_language"), "policy_mode": "normal"}
+        cag = {**ordinary, "policy_mode": "cag_tf", "input_modality": None}
+        cases = (
+            (ordinary, None, "cag_tf"),
+            (cag, None, "normal"),
+            (openvla_metadata("vision_language"), None, "normal"),
+            ({**ordinary, "policy_mode": "unknown"}, None, None),
+            (cag, "vision_language", "cag_tf"),
+        )
+        previous_dir = os.getcwd()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as temporary_dir:
+            try:
+                os.chdir(temporary_dir)
+                for value, modality, policy_mode in cases:
+                    with self.subTest(value=value, mode=policy_mode), self.assertRaises(ValueError):
+                        self.run_empty_suite(value, modality, policy_mode)
+                    self.assertFalse(Path("rollouts").exists())
+            finally:
+                os.chdir(previous_dir)
+
+    def test_normal_and_cag_runs_have_distinct_manifests_and_directories(self):
+        previous_dir = os.getcwd()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as temporary_dir:
+            try:
+                os.chdir(temporary_dir)
+                for policy_mode in ("normal", "cag_tf", "cag_va"):
+                    with self.subTest(mode=policy_mode):
+                        value = {**openvla_metadata("vision_language"), "policy_mode": policy_mode}
+                        expected_modality = "vision_language" if policy_mode == "normal" else None
+                        suffix = "vision_language" if policy_mode == "normal" else policy_mode
+                        if policy_mode != "normal":
+                            value["input_modality"] = None
+                            value["cag_guidance_scale"] = 2.0
+                            value["branches"] = {
+                                "conditioned": openvla_metadata("vision_language"),
+                                "unconditioned": openvla_metadata("vision"),
+                            }
+                        self.run_empty_suite(value, expected_modality, policy_mode)
+                        path = Path("rollouts/openvla_oft/libero_cf_probe-{}-timestamp/run_config.json".format(suffix))
+                        recorded = json.loads(path.read_text(encoding="utf-8"))
+                        self.assertEqual(recorded["policy_mode"], policy_mode)
+                        self.assertEqual(recorded["args"]["expected_policy_mode"], policy_mode)
+                        self.assertEqual(recorded["input_modality"], expected_modality)
+                        self.assertEqual(recorded["server_metadata"], value)
+                self.assertEqual(len(list(Path("rollouts/openvla_oft").iterdir())), 3)
             finally:
                 os.chdir(previous_dir)
 
@@ -237,8 +315,9 @@ class ModalityContractTest(unittest.TestCase):
                             })
                             self.assertEqual(self.resolve(expected, mode), mode)
                             self.run_empty_suite(expected, mode)
-                            path = Path("rollouts/libero_cf_probe-{}-timestamp/run_config.json".format(mode))
+                            path = Path("rollouts/{}/libero_cf_probe-{}-timestamp/run_config.json".format(model_type, mode))
                             recorded = json.loads(path.read_text(encoding="utf-8"))
+                            self.assertEqual(recorded["model_name"], model_type)
                             self.assertEqual(recorded["server_metadata"], expected)
                             self.assertEqual(recorded["input_modality"], mode)
             finally:
@@ -257,8 +336,9 @@ class ModalityContractTest(unittest.TestCase):
                             self.assertEqual(self.resolve(expected, mode), mode)
                             self.assertEqual(self.resolve(expected, None), mode)
                             self.run_empty_suite(expected, mode)
-                            path = Path("rollouts/libero_cf_probe-{}-timestamp/run_config.json".format(mode))
+                            path = Path("rollouts/openvla_oft/libero_cf_probe-{}-timestamp/run_config.json".format(mode))
                             recorded = json.loads(path.read_text(encoding="utf-8"))
+                            self.assertEqual(recorded["model_name"], "openvla_oft")
                             self.assertEqual(recorded["server_metadata"], expected)
                             self.assertEqual(recorded["input_modality"], mode)
                             self.assertEqual(recorded["args"]["expected_modality"], mode)
@@ -276,8 +356,9 @@ class ModalityContractTest(unittest.TestCase):
                 self.assertFalse(Path("rollouts").exists())
                 with self.assertLogs(level="WARNING"):
                     self.run_empty_suite(legacy, None)
-                path = Path("rollouts/libero_cf_probe-timestamp/run_config.json")
+                path = Path("rollouts/unknown_model/libero_cf_probe-timestamp/run_config.json")
                 recorded = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(recorded["model_name"], "unknown_model")
                 self.assertIsNone(recorded["input_modality"])
                 self.assertEqual(recorded["server_metadata"], legacy)
             finally:
@@ -297,8 +378,9 @@ class ModalityContractTest(unittest.TestCase):
                 }
                 with self.assertLogs(level="WARNING"):
                     self.run_empty_suite(value, None)
-                path = Path("rollouts/libero_cf_probe-timestamp/run_config.json")
+                path = Path("rollouts/unknown_model/libero_cf_probe-timestamp/run_config.json")
                 recorded = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(recorded["model_name"], "unknown_model")
                 self.assertEqual(recorded["server_metadata"], {
                     "reset_pose": [[0.0, 1.25]], "count": 3, "scale": 1.25, "enabled": True,
                 })

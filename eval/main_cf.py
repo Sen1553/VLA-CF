@@ -32,6 +32,7 @@ else:
 LIBERO_DUMMY_ACTION = [0.0] * 6 + [-1.0]
 LIBERO_ENV_RESOLUTION = 256  # resolution used to render training data
 InputModality = Literal["language", "vision", "vision_language"]
+PolicyMode = Literal["normal", "cag_tf", "cag_va"]
 
 
 @dataclasses.dataclass
@@ -47,6 +48,8 @@ class Args:
     starting_task_id: int = 0
     # Validate server-side masking; observations and prompts are not changed here.
     expected_modality: Optional[InputModality] = None
+    # Verify the server's inference mode; this does not switch the server's policy.
+    expected_policy_mode: Optional[PolicyMode] = None
 
     #################################################################################################################
     # LIBERO environment-specific parameters
@@ -61,9 +64,46 @@ class Args:
     # Utils
     #################################################################################################################
     seed: int = 7  # Random Seed (for reproducibility)
+    # Output subdirectory under rollouts; defaults to the server's model_type.
+    model_name: Optional[str] = None
     use_custom_conditions: bool = True
     # Stop before scoring an episode whose rollout raised an exception.
     stop_on_error: bool = False
+
+
+def _resolve_model_name(server_metadata: Dict, model_name: Optional[str]) -> str:
+    """Choose a single directory name for grouping evaluation runs by model."""
+    if model_name is None:
+        metadata = server_metadata if isinstance(server_metadata, dict) else {}
+        model_name = metadata.get("model_type") or "unknown_model"
+    if (
+        not isinstance(model_name, str)
+        or not model_name.strip()
+        or model_name in (".", "..")
+        or "/" in model_name
+        or "\\" in model_name
+    ):
+        raise ValueError("model_name must be a non-empty directory name, such as 'pi05'.")
+    return model_name
+
+
+def _resolve_policy_mode(
+    server_metadata: Dict, expected_policy_mode: Optional[PolicyMode]
+) -> Optional[PolicyMode]:
+    """Record only explicitly reported modes, and reject an unexpected server."""
+    modes = ("normal", "cag_tf", "cag_va")
+    if expected_policy_mode is not None and expected_policy_mode not in modes:
+        raise ValueError(f"Unsupported expected policy mode: {expected_policy_mode!r}")
+    metadata = server_metadata if isinstance(server_metadata, dict) else {}
+    mode = metadata.get("policy_mode")
+    if mode is not None and mode not in modes:
+        raise ValueError(f"Unsupported server policy_mode: {mode!r}")
+    if expected_policy_mode is not None and mode != expected_policy_mode:
+        raise ValueError(
+            f"Server policy mode validation failed: expected {expected_policy_mode!r}, got {mode!r}. "
+            "Set --policy_mode on the OpenVLA server to the expected mode."
+        )
+    return mode
 
 
 def _resolve_input_modality(
@@ -79,6 +119,13 @@ def _resolve_input_modality(
         raise ValueError(f"Unsupported expected modality: {expected_modality!r}")
 
     metadata = server_metadata if isinstance(server_metadata, dict) else {}
+    if metadata.get("policy_mode") in ("cag_tf", "cag_va"):
+        if expected_modality is not None:
+            raise ValueError(
+                "CAG combines two input branches and cannot be checked as a single input modality. "
+                "Use --args.expected_policy_mode instead of --args.expected_modality."
+            )
+        return None
     modality = metadata.get("input_modality")
     is_openvla = metadata.get("model_type") == "openvla_oft"
     errors = []
@@ -185,7 +232,9 @@ def eval_libero(args: Args) -> None:
     # Validate the handshake before creating outputs or launching simulator rollouts.
     client = _websocket_client_policy.WebsocketClientPolicy(args.host, args.port)
     server_metadata = client.get_server_metadata()
+    policy_mode = _resolve_policy_mode(server_metadata, args.expected_policy_mode)
     input_modality = _resolve_input_modality(server_metadata, args.expected_modality)
+    model_name = _resolve_model_name(server_metadata, args.model_name)
 
     # The new result contract applies only to the three approved suites and
     # requires their complete candidate catalog. Other protocols stay separate.
@@ -202,8 +251,9 @@ def eval_libero(args: Args) -> None:
 
     global exp_name
     modality_suffix = f"-{input_modality}" if input_modality is not None else ""
-    exp_name = f"{args.task_suite_name}{modality_suffix}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}"
-    save_path = f"rollouts/{exp_name}"
+    policy_suffix = f"-{policy_mode}" if policy_mode in ("cag_tf", "cag_va") else ""
+    exp_name = f"{args.task_suite_name}{modality_suffix}{policy_suffix}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}"
+    save_path = f"rollouts/{model_name}/{exp_name}"
     video_out_path = f"{save_path}/videos"
     eef_pointcloud_out_path = f"{save_path}/eef_pointclouds"
     trajectory_out_path = f"{save_path}/trajectories"
@@ -219,6 +269,8 @@ def eval_libero(args: Args) -> None:
             {
                 "args": dataclasses.asdict(args),
                 "server_metadata": server_metadata,
+                "model_name": model_name,
+                "policy_mode": policy_mode,
                 "input_modality": input_modality,
                 "evaluation_protocol": "same_destination_first_success_v1" if outcome_metrics_enabled else "legacy",
             },
@@ -226,6 +278,8 @@ def eval_libero(args: Args) -> None:
             indent=2,
             default=_json_metadata_default,
         )
+    logging.info("Rollout output directory: %s", save_path)
+    logging.info("Server policy mode: %s", policy_mode if policy_mode is not None else "unknown")
     logging.info("Server input modality: %s", input_modality if input_modality is not None else "unknown")
     if outcome_metrics_enabled:
         with open(pathlib.Path(save_path) / "evaluation_catalog.json", "w", encoding="utf-8") as fjson:

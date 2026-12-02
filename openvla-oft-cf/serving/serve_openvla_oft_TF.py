@@ -21,9 +21,15 @@ class CounterfactualActionGuidedOpenVLAOFTPolicy(_base_policy.BasePolicy):
         self._base_policy = base_policy
         self._guidance_scale = guidance_scale
         self._metadata: Dict[str, Any] = dict(getattr(base_policy, "metadata", {}))
-        self._metadata["cag_guidance_scale"] = guidance_scale
+        self._metadata.update(
+            policy_mode="cag_tf", cag_variant="tf", cag_guidance_scale=guidance_scale,
+            model_type="openvla_oft", model_backend="pytorch",
+            cag_conditioned_checkpoint=getattr(base_policy.cfg, "pretrained_checkpoint", None),
+            cag_unconditioned_checkpoint=getattr(base_policy.cfg, "pretrained_checkpoint", None),
+        )
 
         self._use_l1_regression = base_policy.cfg.use_l1_regression
+        self._metadata["cag_guidance_space"] = "actions" if self._use_l1_regression else "logits"
         if self._use_l1_regression:
             logging.info("CAG: using action-space guidance (L1 regression outputs).")
         else:
@@ -37,6 +43,8 @@ class CounterfactualActionGuidedOpenVLAOFTPolicy(_base_policy.BasePolicy):
         obs_for_pass = dict(obs)
         if empty_language:
             obs_for_pass["prompt"] = ""
+        if self._use_l1_regression:
+            return self._base_policy.infer(obs_for_pass)
         return self._base_policy.infer_with_logits(obs_for_pass)
 
     def infer(self, obs: Dict[str, Any]) -> Dict[str, Any]:
@@ -54,6 +62,8 @@ class CounterfactualActionGuidedOpenVLAOFTPolicy(_base_policy.BasePolicy):
             outputs["actions"] = guided_actions
             outputs["action_logits"] = None
         else:
+            if cond_logits is None or uncond_logits is None:
+                raise ValueError("Discrete CAG requires action_logits from both policy branches.")
             guided_logits = np.asarray(uncond_logits, dtype=np.float32) + self._guidance_scale * (
                 np.asarray(cond_logits, dtype=np.float32) - np.asarray(uncond_logits, dtype=np.float32)
             )

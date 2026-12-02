@@ -1,4 +1,4 @@
-"""Ordinary OpenVLA server contracts without Torch, model weights, or a socket."""
+"""OpenVLA policy-mode contracts without Torch, model weights, or a socket."""
 
 import ast
 import contextlib
@@ -6,6 +6,7 @@ import copy
 import dataclasses
 import io
 import logging
+import math
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, Literal, Optional
@@ -30,9 +31,13 @@ def load_server():
         "dataclass": dataclasses.dataclass,
         "replace": dataclasses.replace,
         "Literal": Literal,
+        "Optional": Optional,
         "logging": logging,
+        "math": math,
         "NUM_ACTIONS_CHUNK": 8,
         "OpenVLAOFTPolicy": Mock(),
+        "CAGTFPolicy": Mock(return_value=SimpleNamespace(metadata={})),
+        "CAGVAPolicy": Mock(return_value=SimpleNamespace(metadata={})),
         "WebsocketPolicyServer": Mock(),
     }
     exec(compile(tree, str(SERVER_PATH), "exec"), namespace)
@@ -64,6 +69,9 @@ class OpenVLAModalityTest(unittest.TestCase):
         self.Args = self.namespace["Args"]
         self.loader = self.namespace["OpenVLAOFTPolicy"]
         self.server = self.namespace["WebsocketPolicyServer"]
+        self.tf_wrapper = self.namespace["CAGTFPolicy"]
+        self.va_wrapper = self.namespace["CAGVAPolicy"]
+        self.policies = []
         # Keep unrelated metadata and conflicting old values to test the
         # handshake's authoritative fields without mutating the shared policy.
         self.original_metadata = {
@@ -82,6 +90,7 @@ class OpenVLAModalityTest(unittest.TestCase):
                 empty_language=kwargs["empty_language"],
                 cfg=SimpleNamespace(pretrained_checkpoint=model_path, **kwargs),
             )
+            self.policies.append(self.policy)
             return self.policy
 
         self.loader.side_effect = create_policy
@@ -157,6 +166,7 @@ class OpenVLAModalityTest(unittest.TestCase):
                     state_visible = use_proprio and modality != "language"
                     self.assertEqual(metadata, {
                         **self.metadata_snapshot,
+                        "policy_mode": "normal",
                         "model_type": "openvla_oft",
                         "model_backend": "pytorch",
                         "input_modality": modality,
@@ -179,6 +189,119 @@ class OpenVLAModalityTest(unittest.TestCase):
                     self.server.return_value.serve_forever.assert_called_once_with()
                     self.assertEqual(self.resolve(metadata, modality), modality)
                     self.assertEqual(self.resolve(metadata, None), modality)
+                    self.tf_wrapper.assert_not_called()
+                    self.va_wrapper.assert_not_called()
+
+    def test_default_policy_mode_is_normal(self):
+        args = self.Args(model_path="/checkpoint", modality="vision_language")
+        self.assertEqual(args.policy_mode, "normal")
+        self.namespace["main"](args)
+        self.loader.assert_called_once()
+        self.assertIs(self.server.call_args.kwargs["policy"], self.policies[0])
+        self.assertEqual(self.server.call_args.kwargs["metadata"]["policy_mode"], "normal")
+        self.tf_wrapper.assert_not_called()
+        self.va_wrapper.assert_not_called()
+
+    def test_invalid_policy_mode_or_cag_configuration_fails_before_model_loading(self):
+        configurations = [
+            {"policy_mode": "unknown"},
+            {"policy_mode": "cag_tf", "modality": "vision"},
+            {"policy_mode": "cag_tf", "modality": "language"},
+            {"policy_mode": "cag_va"},
+            {"policy_mode": "cag_va", "unconditioned_model_path": ""},
+            {"policy_mode": "cag_va", "unconditioned_model_path": "   "},
+            {"policy_mode": "normal", "unconditioned_model_path": "/va"},
+            {"policy_mode": "cag_tf", "unconditioned_model_path": "/va"},
+        ]
+        for policy_mode in ("cag_tf", "cag_va"):
+            for scale in (0.0, -1.0, float("nan"), float("inf"), -float("inf")):
+                configurations.append({
+                    "policy_mode": policy_mode,
+                    "unconditioned_model_path": "/va" if policy_mode == "cag_va" else None,
+                    "guidance_scale": scale,
+                })
+        for changes in configurations:
+            with self.subTest(changes=changes):
+                options = {"model_path": "/checkpoint", "modality": "vision_language", **changes}
+                with self.assertRaises(ValueError):
+                    self.namespace["main"](self.Args(**options))
+        self.loader.assert_not_called()
+        self.server.assert_not_called()
+        self.tf_wrapper.assert_not_called()
+        self.va_wrapper.assert_not_called()
+
+    def test_cag_tf_wraps_one_policy_and_reports_both_branches(self):
+        args = self.Args(
+            model_path="/checkpoint", modality="vision_language", policy_mode="cag_tf",
+            task_suite_name="libero_object", guidance_scale=2.5,
+        )
+        snapshot = dataclasses.asdict(args)
+        self.namespace["main"](args)
+        self.assertEqual(dataclasses.asdict(args), snapshot)
+        self.loader.assert_called_once()
+        base_policy = self.policies[0]
+        self.assertFalse(base_policy.empty_language)
+        self.assertFalse(base_policy.cfg.mask_vision_tokens)
+        self.tf_wrapper.assert_called_once_with(base_policy, guidance_scale=2.5)
+        self.va_wrapper.assert_not_called()
+        options = self.server.call_args.kwargs
+        self.assertIs(options["policy"], self.tf_wrapper.return_value)
+        metadata = options["metadata"]
+        self.assertEqual(metadata["policy_mode"], "cag_tf")
+        self.assertIsNone(metadata["input_modality"])
+        self.assertEqual(metadata["cag_variant"], "tf")
+        self.assertEqual(metadata["cag_guidance_scale"], 2.5)
+        self.assertEqual(metadata["cag_guidance_space"], "actions")
+        self.assertEqual(metadata["cag_conditioned_checkpoint"], "/checkpoint")
+        self.assertEqual(metadata["cag_unconditioned_checkpoint"], "/checkpoint")
+        self.assertEqual(metadata["branches"]["conditioned"]["input_modality"], "vision_language")
+        self.assertFalse(metadata["branches"]["conditioned"]["empty_language"])
+        self.assertEqual(metadata["branches"]["unconditioned"]["input_modality"], "vision")
+        self.assertTrue(metadata["branches"]["unconditioned"]["empty_language"])
+        # Synthetic metadata for the empty-prompt pass must not change the base policy.
+        self.assertFalse(base_policy.empty_language)
+        self.assertEqual(self.original_metadata, self.metadata_snapshot)
+        self.assertIsNone(self.resolve(metadata, None))
+        with self.assertRaises(ValueError):
+            self.resolve(metadata, "vision_language")
+
+    def test_cag_va_loads_distinct_checkpoint_and_matches_branch_settings(self):
+        args = self.Args(
+            model_path="/checkpoint", unconditioned_model_path="/va-checkpoint",
+            modality="vision_language", policy_mode="cag_va", guidance_scale=1.5,
+            use_l1_regression=False, use_proprio=False, device="cuda:2", port=8765,
+        )
+        self.namespace["main"](args)
+        self.assertEqual(self.loader.call_count, 2)
+        conditioned, unconditioned = self.policies
+        self.assertEqual(conditioned.cfg.pretrained_checkpoint, "/checkpoint")
+        self.assertEqual(unconditioned.cfg.pretrained_checkpoint, "/va-checkpoint")
+        self.assertFalse(conditioned.empty_language)
+        self.assertTrue(unconditioned.empty_language)
+        for policy in self.policies:
+            self.assertFalse(policy.cfg.mask_vision_tokens)
+            self.assertFalse(policy.cfg.use_proprio)
+            self.assertFalse(policy.cfg.use_l1_regression)
+            self.assertEqual(policy.cfg.device, "cuda:2")
+        self.va_wrapper.assert_called_once_with(
+            conditioned_policy=conditioned, unconditioned_policy=unconditioned, guidance_scale=1.5,
+        )
+        self.tf_wrapper.assert_not_called()
+        options = self.server.call_args.kwargs
+        self.assertIs(options["policy"], self.va_wrapper.return_value)
+        self.assertEqual(options["port"], 8765)
+        metadata = options["metadata"]
+        self.assertEqual(metadata["policy_mode"], "cag_va")
+        self.assertIsNone(metadata["input_modality"])
+        self.assertEqual(metadata["cag_variant"], "va")
+        self.assertEqual(metadata["cag_guidance_scale"], 1.5)
+        self.assertEqual(metadata["cag_guidance_space"], "logits")
+        self.assertEqual(metadata["cag_conditioned_checkpoint"], "/checkpoint")
+        self.assertEqual(metadata["cag_unconditioned_checkpoint"], "/va-checkpoint")
+        self.assertEqual(metadata["branches"]["conditioned"]["checkpoint"], "/checkpoint")
+        self.assertEqual(metadata["branches"]["unconditioned"]["checkpoint"], "/va-checkpoint")
+        self.assertTrue(metadata["branches"]["unconditioned"]["empty_language"])
+        self.assertEqual(self.original_metadata, self.metadata_snapshot)
 
     def test_metadata_reads_actual_policy_settings_without_polluting_shared_metadata(self):
         constructor = self.loader.side_effect
@@ -221,6 +344,28 @@ class OpenVLAModalityTest(unittest.TestCase):
                 args = tyro.cli(self.Args, args=["--model-path", "/checkpoint", "--modality", modality])
                 self.assertEqual(args.model_path, "/checkpoint")
                 self.assertEqual(args.modality, modality)
+
+    @unittest.skipIf(tyro is None, "Optional real CLI parsing requires tyro")
+    def test_tyro_accepts_explicit_policy_modes(self):
+        for policy_mode in ("normal", "cag_tf", "cag_va"):
+            for separator in ("-", "_"):
+                with self.subTest(policy_mode=policy_mode, separator=separator):
+                    options = [
+                        "--model{}path".format(separator), "/checkpoint", "--modality", "vision_language",
+                        "--policy{}mode".format(separator), policy_mode,
+                        "--guidance{}scale".format(separator), "2.5",
+                    ]
+                    if policy_mode == "cag_va":
+                        options.extend([
+                            "--unconditioned{0}model{0}path".format(separator), "/va-checkpoint",
+                        ])
+                    args = tyro.cli(self.Args, args=options)
+                    self.assertEqual(args.model_path, "/checkpoint")
+                    self.assertEqual(args.policy_mode, policy_mode)
+                    self.assertEqual(args.guidance_scale, 2.5)
+                    self.assertEqual(
+                        args.unconditioned_model_path, "/va-checkpoint" if policy_mode == "cag_va" else None,
+                    )
 
     @unittest.skipIf(tyro is None, "Optional real CLI parsing requires tyro")
     def test_tyro_rejects_missing_or_invalid_modality(self):

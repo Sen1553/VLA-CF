@@ -19,7 +19,8 @@ from experiments.robot.openvla_utils import (
     get_noisy_action_projector,
     get_processor,
     get_proprio_projector,
-    get_vla
+    get_vla,
+    prepare_images_for_vla,
 )
 from experiments.robot.robot_utils import (
     get_action,
@@ -159,6 +160,7 @@ class OpenVLAOFTPolicy(_base_policy.BasePolicy):
         # Metadata for clients
         self._metadata: Dict[str, Any] = {
             "policy_name": "OpenVLA",
+            "policy_mode": "normal",
             "expects": {
                 # Primary scene image (agentview); we also accept already-processed `full_image`
                 "full_image": {"keys": ["observation/full_image", "observation/agentview_image"], "shape": [-1, -1, 3], "dtype": "uint8"},
@@ -299,29 +301,55 @@ class OpenVLAOFTPolicy(_base_policy.BasePolicy):
         """
         return self._infer_with_optionally_returned_logits(obs, return_logits=True)
 
+    def _predict_discrete_actions_with_logits(self, observation, task_description):
+        """Use the model's logits API without changing upstream action helpers."""
+        with torch.inference_mode():
+            images = [observation["full_image"]]
+            if self.cfg.num_images_in_input > 1:
+                images.extend(image for key, image in observation.items() if "wrist" in key)
+            images = prepare_images_for_vla(images, self.cfg)
+            prompt = f"In: What action should the robot take to {task_description.lower()}?\nOut:"
+            inputs = self.processor(prompt, images[0]).to(self.device, dtype=torch.bfloat16)
+            if len(images) > 1:
+                wrist_inputs = [
+                    self.processor(prompt, image).to(self.device, dtype=torch.bfloat16)
+                    for image in images[1:]
+                ]
+                inputs["pixel_values"] = torch.cat(
+                    [inputs["pixel_values"]] + [item["pixel_values"] for item in wrist_inputs], dim=1,
+                )
+            actions, _, action_logits = self.model.predict_action(
+                **inputs,
+                unnorm_key=self.cfg.unnorm_key,
+                do_sample=False,
+                return_logits=True,
+            )
+        if action_logits is None:
+            raise ValueError("Discrete CAG requires action logits from model.predict_action().")
+        return actions, action_logits
+
     def _infer_with_optionally_returned_logits(self, obs: Dict[str, Any], return_logits: bool) -> Dict[str, Any]:
         observation = self._prepare_observation(obs)
         task_description = obs["prompt"]
         if self.empty_language:
             task_description = ""
 
-        result = get_action(
-            self.cfg,
-            self.model,
-            observation,
-            task_description,
-            processor=self.processor,
-            action_head=self.action_head,
-            proprio_projector=self.proprio_projector,
-            noisy_action_projector=self.noisy_action_projector,
-            use_film=self.cfg.use_film,
-            return_logits=return_logits,
-        )
-
-        if return_logits:
-            actions, action_logits = result
+        if return_logits and self.action_head is None:
+            actions, action_logits = self._predict_discrete_actions_with_logits(observation, task_description)
         else:
-            actions = result
+            # The upstream get_action/get_vla_action API does not accept
+            # return_logits. Normal evaluation and continuous CAG use it as-is.
+            actions = get_action(
+                self.cfg,
+                self.model,
+                observation,
+                task_description,
+                processor=self.processor,
+                action_head=self.action_head,
+                proprio_projector=self.proprio_projector,
+                noisy_action_projector=self.noisy_action_projector,
+                use_film=self.cfg.use_film,
+            )
             action_logits = None
 
         outputs = {"actions": self._postprocess(actions)}
