@@ -774,6 +774,16 @@ VLA-CF/
 
 ---
 
+## Local experiment analyzer
+
+Browse the modality experiments in `rollouts/whole_experiment`, inspect individual episodes and trajectories, and replay videos at 0.25–8× speed:
+
+```bash
+node tools/experiment_analyzer/server.mjs
+```
+
+Open `http://127.0.0.1:8765` after indexing finishes. Windows users can also run `tools/experiment_analyzer/start.cmd`. The tool uses Node.js 20+ without additional packages and reads the experiment files locally. It exports the Following/Deviation comparison table, task and episode CSVs, and an audit of the source metrics. See [the analyzer guide](tools/experiment_analyzer/README.md) for metric definitions and usage.
+
 ## Citation
 
 If you find our work useful, please cite:

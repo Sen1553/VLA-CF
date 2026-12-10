@@ -30,3 +30,5 @@ ccfa-workfiles
 openpi-cf/.venv
 
 *.log
+
+tools
