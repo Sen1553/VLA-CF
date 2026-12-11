@@ -116,7 +116,8 @@ def _alignment_issues(group):
 
 def _print_overview(handle, names, limit):
     print("File: {}".format(Path(handle.filename).resolve()))
-    for key in ("schema_version", "created_at_utc", "run_status", "suite", "model_name", "input_modality"):
+    for key in ("schema_version", "detector_version", "collection_stop_mode", "created_at_utc",
+                "run_status", "suite", "model_name", "input_modality"):
         print("  {}: {}".format(key, _short(handle.attrs.get(key, "unknown"))))
     groups = [handle["data"][name] for name in names]
     valid = [group for group in groups if bool(group.attrs.get("pick_valid", False))
@@ -127,8 +128,10 @@ def _print_overview(handle, names, limit):
         len(groups), len(valid), following, wrong, len(groups) - following - wrong))
     reasons = Counter(str(group.attrs.get("end_reason", "unknown")) for group in groups)
     objects = Counter(str(group.attrs.get("actual_picked_object_id") or "unknown") for group in valid)
+    triggers = Counter(str(group.attrs.get("pick_trigger") or "unrecorded") for group in valid)
     print("End reasons (from episodes): {}".format(dict(sorted(reasons.items()))))
     print("Picked objects (valid picks): {}".format(dict(sorted(objects.items()))))
+    print("Pick triggers (valid picks; older files may be unrecorded): {}".format(dict(sorted(triggers.items()))))
     print("\ndemo | task | init | repeat | actions(committed/stored) | observations(committed/stored) | end | picked | match")
     shown = names[:limit] if limit else names
     for name in shown:
@@ -195,16 +198,35 @@ def _print_frame(group, index, window_length):
                 print("  {}[{}] = {}".format(key, index, ds[index]))
     else:
         print("  No outgoing executed action at this observation (normal for the terminal frame).")
+    scalar_evidence = ("co_motion_eef_rise", "co_motion_window_ready",
+                       "gripper_command_valid", "gripper_close_command")
+    scalar_values = {}
+    for key in scalar_evidence:
+        ds = _dataset(group, "label_evidence/" + key)
+        if ds is not None and ds.ndim == 1 and index < ds.shape[0]:
+            scalar_values[key] = ds[index]
+    if scalar_values:
+        print("  Co-motion window/command evidence:")
+        for key in scalar_evidence:
+            print("    {}={}".format(key, _short(scalar_values[key]) if key in scalar_values else "unavailable"))
+        print("    gripper_close_command means a positive incoming command, not measured physical closure.")
+        if not scalar_values.get("co_motion_window_ready", False):
+            print("    Window is not ready; partial/initial drift and rise values do not confirm co-motion.")
+    else:
+        print("  Co-motion window/command evidence unavailable (older file or incomplete recording).")
     names = _dataset(group, "object_names")
     if names is not None:
         print("  Pick evidence by object (oracle labels, not model inputs):")
         for column, name in enumerate(names.asstr()[:]):
             values = []
-            for key in ("grasp_contact", "lift_height", "eef_distance", "stable_count"):
+            for key in ("grasp_contact", "lift_height", "eef_distance", "stable_count", "contact_valid",
+                        "co_motion_candidate_count", "co_motion_valid", "co_motion_relative_drift",
+                        "co_motion_object_rise"):
                 ds = _dataset(group, "label_evidence/" + key)
                 if ds is not None and ds.ndim == 2 and index < ds.shape[0] and column < ds.shape[1]:
                     values.append("{}={}".format(key, _short(ds[index, column])))
             print("    {}: {}".format(name, ", ".join(values) or "unavailable"))
+        print("    stable_count is the contact-branch count; co_motion_candidate_count does not itself confirm a pick.")
 
 
 def _preview_indices(count, requested, selected):

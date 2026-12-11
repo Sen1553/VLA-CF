@@ -32,3 +32,4 @@ openpi-cf/.venv
 *.log
 
 tools
+datasets

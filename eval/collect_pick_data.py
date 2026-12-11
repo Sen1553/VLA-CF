@@ -1,4 +1,4 @@
-"""Collect natural LIBERO-CF rollouts up to the first stable pick, into HDF5.
+"""Collect LIBERO-CF pick rollouts, optionally finishing the final query prefix.
 
 Run from the repository root in the same environment as main_cf.py:
     python eval/collect_pick_data.py --args.task_ids 3 --args.num_init_states 10
@@ -8,6 +8,7 @@ policy dependencies are imported only by collect_pick_data(), so the detector,
 writer and rollout loop can be tested without a renderer or a model server.
 """
 
+from collections import deque
 import dataclasses
 from datetime import datetime, timezone
 import hashlib
@@ -22,7 +23,7 @@ import numpy as np
 
 
 SCHEMA_VERSION = "libero_cf_pick_v1"
-DETECTOR_VERSION = "lift_bilateral_grasp_hold_v1"
+DETECTOR_VERSION = "contact_or_co_motion_hold_v2"
 DUMMY_ACTION = [0.0] * 6 + [-1.0]
 
 
@@ -47,9 +48,25 @@ class Args:
     resize_size: int = 224
     render_size: int = 256
     replan_steps: int = 5
+
+    # After a unique pick, finish this query's planned prefix (usually 5 steps).
+    # Environment termination, step limits and errors still stop immediately.
+    finish_query_after_pick: bool = False
+
     lift_height: float = 0.03
     stable_steps: int = 5
     max_eef_distance: float = 0.20
+
+    # Supplement contact-based detection with sustained object/EEF co-motion.
+    enable_co_motion: bool = True
+
+    # Consecutive post-action observations (5 samples span 4 time intervals).
+    co_motion_steps: int = 5
+
+    co_motion_max_eef_distance: float = 0.12
+    co_motion_max_relative_drift: float = 0.005
+    co_motion_min_rise: float = 0.01
+
     output_path: Optional[Path] = None
 
     # Save one main-camera MP4 per trajectory to <output_stem>_videos/.
@@ -86,7 +103,10 @@ def _validate_args(args):
             raise ValueError("{} must be positive".format(field))
     if args.init_state_start < 0 or args.num_steps_wait < 0:
         raise ValueError("init_state_start and num_steps_wait must be nonnegative")
-    for field in ("lift_height", "max_eef_distance"):
+    if args.co_motion_steps < 2:
+        raise ValueError("co_motion_steps must be at least 2")
+    for field in ("lift_height", "max_eef_distance", "co_motion_max_eef_distance",
+                  "co_motion_max_relative_drift", "co_motion_min_rise"):
         if not np.isfinite(getattr(args, field)) or getattr(args, field) <= 0:
             raise ValueError("{} must be finite and positive".format(field))
     if (args.prompt_override is None) != (args.requested_object_id is None):
@@ -159,35 +179,127 @@ def _save_episode_video(group, video_dir):
                 logging.warning("Could not remove partial video: %s", temporary_path, exc_info=True)
 
 
-class StablePickDetector:
-    """Conservative event label: bilateral grasp + relative lift + proximity.
+def _rotation_from_xyzw(quaternion):
+    """Return the EEF-to-world rotation; do not mutate the observation buffer."""
+    quat = np.asarray(quaternion, dtype=np.float64)
+    if quat.shape != (4,) or not np.isfinite(quat).all():
+        raise ValueError("EEF quaternion must be a finite xyzw vector")
+    norm = np.linalg.norm(quat)
+    if not np.isfinite(norm) or norm < 1e-12:
+        raise ValueError("EEF quaternion must have finite nonzero norm")
+    x, y, z, w = quat / norm
+    return np.asarray([
+        [1 - 2 * (y*y + z*z), 2 * (x*y - z*w), 2 * (x*z + y*w)],
+        [2 * (x*y + z*w), 1 - 2 * (x*x + z*z), 2 * (y*z - x*w)],
+        [2 * (x*z - y*w), 2 * (y*z + x*w), 1 - 2 * (x*x + y*y)],
+    ])
 
-    All three criteria must hold at consecutive control steps for the SAME
-    object. This is a configurable heuristic, not a guarantee of pick success.
-    The stabilized, per-object initial height handles objects starting on stacks.
+
+class StablePickDetector:
+    """Latch the first contact-based OR kinematically confirmed pick event.
+
+    Both branches use per-object initial height. Co-motion additionally requires
+    sustained closing commands, lift/proximity, EEF-local position stability and
+    upward object/EEF displacement. These are configurable labeling heuristics,
+    not proof of support clearance or future grasp stability.
     """
 
     def __init__(self, initial_positions, args):
         self.initial_z = np.asarray(initial_positions, dtype=np.float64)[:, 2].copy()
         self.args = args
         self.counts = np.zeros(len(self.initial_z), dtype=np.int32)
+        self.co_motion_counts = np.zeros_like(self.counts)
+        self.co_motion_valid = np.zeros(len(self.counts), dtype=bool)
+        self.co_motion_relative_drift = np.zeros(len(self.counts))
+        self.co_motion_object_rise = np.zeros(len(self.counts))
+        self.co_motion_eef_rise = 0.0
+        self.co_motion_window_ready = False
+        self.gripper_command_valid = False
+        self.gripper_close_command = False
+        self._history = deque(maxlen=args.co_motion_steps)
+        self._event = None
+        self.trigger = ""
 
-    def update(self, positions, grasped, eef_pos):
-        positions = np.asarray(positions)
+    def update(self, positions, grasped, eef_pos, *, eef_quat=None, gripper_command=None):
+        positions = np.asarray(positions, dtype=np.float64)
+        eef_pos = np.asarray(eef_pos, dtype=np.float64)
+        if positions.shape != (len(self.initial_z), 3) or eef_pos.shape != (3,):
+            raise ValueError("Object/EEF positions have unexpected shapes")
+        if not np.isfinite(positions).all() or not np.isfinite(eef_pos).all():
+            raise ValueError("Object/EEF positions must be finite")
+        grasped = np.asarray(grasped, dtype=bool)
+        if grasped.shape != self.counts.shape:
+            raise ValueError("One grasp-contact flag is required per object")
         lift = positions[:, 2] - self.initial_z
-        distance = np.linalg.norm(positions - np.asarray(eef_pos), axis=1)
-        eligible = (np.asarray(grasped, dtype=bool)
+        distance = np.linalg.norm(positions - eef_pos, axis=1)
+        eligible = (grasped
                     & (lift >= self.args.lift_height)
                     & (distance <= self.args.max_eef_distance))
         self.counts = np.where(eligible, self.counts + 1, 0).astype(np.int32)
-        stable = np.flatnonzero(self.counts >= self.args.stable_steps)
-        # Do not choose an arbitrary object when another lifted object is also
-        # currently grasped (even if its hold counter has not matured yet).
-        if len(stable) and np.count_nonzero(eligible) > 1:
-            return "ambiguous_pick", None, lift, distance
-        if len(stable) == 1:
-            return "pick_complete", int(stable[0]), lift, distance
-        return None, None, lift, distance
+        contact_valid = self.counts >= self.args.stable_steps
+        self._update_co_motion(positions, eef_pos, eef_quat, gripper_command, lift, distance)
+        confirmed = contact_valid | self.co_motion_valid
+        # Preserve conservative handling of a second current contact candidate,
+        # including disagreement between the two branches about the object.
+        candidates = eligible | self.co_motion_valid
+        if self._event is None and confirmed.any():
+            if np.count_nonzero(candidates) > 1:
+                self._event = ("ambiguous_pick", None)
+            else:
+                picked = int(np.flatnonzero(confirmed)[0])
+                self._event = ("pick_complete", picked)
+                self.trigger = ("both" if contact_valid[picked] and self.co_motion_valid[picked]
+                                else "contact" if contact_valid[picked] else "co_motion")
+        reason, picked = self._event or (None, None)
+        return reason, picked, lift, distance
+
+    def _update_co_motion(self, positions, eef_pos, eef_quat, gripper_command, lift, distance):
+        self.co_motion_valid[:] = False
+        self.co_motion_relative_drift[:] = 0
+        self.co_motion_object_rise[:] = 0
+        self.co_motion_eef_rise = 0.0
+        self.co_motion_window_ready = False
+        self.gripper_command_valid = gripper_command is not None
+        if self.gripper_command_valid and not np.isfinite(gripper_command):
+            raise ValueError("Gripper command must be finite")
+        # Positive is the LIBERO/Panda close command, not proof of actual closure.
+        self.gripper_close_command = self.gripper_command_valid and gripper_command > 0
+        if not self.args.enable_co_motion or eef_quat is None or not self.gripper_command_valid:
+            self.co_motion_counts[:] = 0
+            self._history.clear()
+            return
+        rotation = _rotation_from_xyzw(eef_quat)
+        relative_local = (positions - eef_pos) @ rotation
+        self._history.append((positions.copy(), eef_pos.copy(), relative_local))
+        candidate = (self.gripper_close_command & (lift >= self.args.lift_height)
+                     & (distance <= self.args.co_motion_max_eef_distance))
+        self.co_motion_counts = np.where(candidate, self.co_motion_counts + 1, 0).astype(np.int32)
+        first_positions, first_eef, first_relative = self._history[0]
+        relatives = np.stack([item[2] for item in self._history])
+        self.co_motion_relative_drift = np.linalg.norm(relatives - first_relative, axis=2).max(axis=0)
+        self.co_motion_object_rise = positions[:, 2] - first_positions[:, 2]
+        self.co_motion_eef_rise = float(eef_pos[2] - first_eef[2])
+        self.co_motion_window_ready = len(self._history) == self.args.co_motion_steps
+        if self.co_motion_window_ready:
+            self.co_motion_valid = (
+                (self.co_motion_counts >= self.args.co_motion_steps)
+                & (self.co_motion_relative_drift <= self.args.co_motion_max_relative_drift)
+                & (self.co_motion_object_rise >= self.args.co_motion_min_rise)
+                & (self.co_motion_eef_rise >= self.args.co_motion_min_rise)
+            )
+
+    def evidence(self):
+        return {
+            "contact_valid": self.counts >= self.args.stable_steps,
+            "co_motion_candidate_count": self.co_motion_counts.copy(),
+            "co_motion_valid": self.co_motion_valid.copy(),
+            "co_motion_relative_drift": self.co_motion_relative_drift.copy(),
+            "co_motion_object_rise": self.co_motion_object_rise.copy(),
+            "co_motion_eef_rise": np.asarray(self.co_motion_eef_rise),
+            "co_motion_window_ready": np.asarray(self.co_motion_window_ready),
+            "gripper_command_valid": np.asarray(self.gripper_command_valid),
+            "gripper_close_command": np.asarray(self.gripper_close_command),
+        }
 
 
 class SimulatorReader:
@@ -263,8 +375,14 @@ class EpisodeWriter:
         group.attrs.update(metadata)
         group.attrs.update({"status": "collecting", "end_reason": "incomplete",
                             "pick_valid": False, "actual_picked_object_id": "",
+                            "pick_trigger": "",
                             "pick_matches_prompt": -1, "num_samples": 0,
                             "num_observations": 0, "num_env_steps": 0,
+                            "first_pick_observation_index": -1,
+                            "first_picked_object_id": "", "first_pick_trigger": "",
+                            "pick_end_observation_index": -1,
+                            "episode_end_observation_index": -1,
+                            "post_pick_steps": 0, "pick_tail_stop_reason": "",
                             "task_success_evaluated": False})
         self.observation_paths = []
         self.transition_paths = ("actions", "rewards", "dones", "policy_query_id", "policy_query_step")
@@ -300,12 +418,14 @@ class EpisodeWriter:
         self.group.attrs["num_observations"] = 1
         self.group.file.flush()
 
-    def query(self, actions):
+    def query(self, actions, planned_execution_steps=None):
         queries = self.group["policy_queries"]
         query_id = len(queries)
         query = queries.create_group("query_{:06d}".format(query_id))
         query.create_dataset("actions", data=actions)
         query.attrs.update({"observation_index": int(self.group.attrs["num_samples"]),
+                            "planned_execution_steps": (len(actions) if planned_execution_steps is None
+                                                        else planned_execution_steps),
                             "executed_steps": 0})
         return query_id
 
@@ -321,7 +441,17 @@ class EpisodeWriter:
         self.group["policy_queries/query_{:06d}".format(query_id)].attrs["executed_steps"] = query_step + 1
         self.group.file.flush()
 
-    def finish(self, reason, picked_object=None, error=None):
+    def record_pick_event(self, picked_object, pick_trigger):
+        """Persist the first committed unique-pick event, even if its tail later fails."""
+        if int(self.group.attrs["first_pick_observation_index"]) >= 0:
+            return
+        self.group.attrs.update({
+            "first_pick_observation_index": int(self.group.attrs["num_samples"]),
+            "first_picked_object_id": picked_object, "first_pick_trigger": pick_trigger,
+        })
+        self.group.file.flush()
+
+    def finish(self, reason, picked_object=None, error=None, *, pick_trigger="", pick_tail_stop_reason=""):
         # If capture failed after env.step, retain only complete transitions.
         # num_env_steps still records that an unrecorded step was attempted.
         n = int(self.group.attrs["num_samples"])
@@ -332,18 +462,27 @@ class EpisodeWriter:
         for path in self.transition_paths:
             self.group[path].resize(n, axis=0)
         valid = reason == "pick_complete" and picked_object is not None
+        if valid:
+            self.record_pick_event(picked_object, pick_trigger)
+        first_pick = int(self.group.attrs["first_pick_observation_index"])
+        if first_pick >= 0 and reason in ("error", "interrupted"):
+            pick_tail_stop_reason = reason
         self.group.attrs.update({
             "status": "complete" if reason not in ("error", "interrupted") else reason,
             "end_reason": reason, "pick_valid": valid,
             "actual_picked_object_id": picked_object if valid else "",
+            "pick_trigger": pick_trigger if valid else "",
             "pick_matches_prompt": int(picked_object == self.group.attrs["requested_object_id"]) if valid else -1,
-            "pick_end_observation_index": n if valid else -1,
+            "pick_end_observation_index": first_pick if valid else -1,
+            "episode_end_observation_index": n if n_obs else -1,
+            "post_pick_steps": n - first_pick if first_pick >= 0 else 0,
+            "pick_tail_stop_reason": pick_tail_stop_reason,
             "error": error or "",
         })
         self.group.file.flush()
 
 
-def _add_evidence(snapshot, detector, *, initial=False):
+def _add_evidence(snapshot, detector, *, initial=False, action=None):
     if initial:
         lift = np.zeros(len(detector.initial_z))
         distance = np.linalg.norm(snapshot["label_evidence/object_positions"] - snapshot["obs/ee_pos"], axis=1)
@@ -351,10 +490,13 @@ def _add_evidence(snapshot, detector, *, initial=False):
     else:
         reason, picked, lift, distance = detector.update(
             snapshot["label_evidence/object_positions"], snapshot["label_evidence/grasp_contact"],
-            snapshot["obs/ee_pos"])
+            snapshot["obs/ee_pos"], eef_quat=snapshot["obs/eef_quat"],
+            gripper_command=action[6] if action is not None else None)
     snapshot["label_evidence/lift_height"] = lift
     snapshot["label_evidence/eef_distance"] = distance
     snapshot["label_evidence/stable_count"] = detector.counts.copy()
+    for key, value in detector.evidence().items():
+        snapshot["label_evidence/" + key] = value
     return reason, picked
 
 
@@ -381,9 +523,10 @@ def collect_episode(env, client, initial_state, writer, args, reader_factory):
         detector = StablePickDetector(snapshot["label_evidence/object_positions"], args)
         _add_evidence(snapshot, detector, initial=True)
         writer.start(snapshot, names, env.sim.model.get_xml())
-        chunk, query_id, query_step = None, -1, 0
+        chunk, query_id, query_step, query_limit = None, -1, 0, 0
+        pending_pick = None
         for step in range(args.max_steps):
-            if chunk is None or query_step >= min(args.replan_steps, len(chunk)):
+            if chunk is None or query_step >= query_limit:
                 element = {"observation/image": snapshot["image"],
                            "observation/wrist_image": snapshot["wrist_image"],
                            "observation/state": snapshot["state"],
@@ -393,18 +536,38 @@ def collect_episode(env, client, initial_state, writer, args, reader_factory):
                     chunk = chunk.reshape(1, -1)
                 if chunk.ndim != 2 or chunk.shape[1] != 7 or not len(chunk) or not np.isfinite(chunk).all():
                     raise ValueError("Policy actions must be a finite nonempty (H, 7) array")
-                query_id = writer.query(chunk)
+                query_limit = min(args.replan_steps, len(chunk))
+                query_id = writer.query(chunk, planned_execution_steps=query_limit)
                 query_step = 0
             action = chunk[query_step].copy()
             obs, reward, done, _ = env.step(action.tolist())
             group.attrs["num_env_steps"] = step + 1
             snapshot = reader.read(obs)
-            reason, picked_index = _add_evidence(snapshot, detector)
+            reason, picked_index = _add_evidence(snapshot, detector, action=action)
             writer.transition(action, reward, done, query_id, query_step, snapshot)
             query_step += 1
-            if reason is not None:
-                writer.finish(reason, names[picked_index] if picked_index is not None else None)
+            if reason == "ambiguous_pick":
+                writer.finish(reason)
                 return reason
+            if reason == "pick_complete" and pending_pick is None:
+                pending_pick = (names[picked_index], detector.trigger)
+                writer.record_pick_event(*pending_pick)
+            if pending_pick is not None:
+                # Keep the first event even if the object drops during this tail.
+                # Return at the query boundary, before another inference can occur.
+                stop_reason = None
+                if done:
+                    stop_reason = "env_done"
+                elif not args.finish_query_after_pick:
+                    stop_reason = "immediate"
+                elif query_step >= query_limit:
+                    stop_reason = "query_complete"
+                elif step + 1 >= args.max_steps:
+                    stop_reason = "max_steps"
+                if stop_reason is not None:
+                    writer.finish("pick_complete", pending_pick[0], pick_trigger=pending_pick[1],
+                                  pick_tail_stop_reason=stop_reason)
+                    return "pick_complete"
             if done:
                 writer.finish("env_done_before_pick")
                 return "env_done_before_pick"
@@ -464,6 +627,8 @@ def collect_pick_data(args: Args) -> None:
     with h5py.File(path, "x") as handle:
         handle.attrs.update({
             "schema_version": SCHEMA_VERSION, "detector_version": DETECTOR_VERSION,
+            "collection_stop_mode": ("finish_query_after_pick" if args.finish_query_after_pick
+                                     else "immediate_pick"),
             "created_at_utc": timestamp, "run_status": "collecting",
             "config_json": _json(dataclasses.asdict(args)), "server_metadata_json": _json(server_metadata),
             "input_modality": modality or "unknown", "policy_mode": policy_mode or "unknown",
