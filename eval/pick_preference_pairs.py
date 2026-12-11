@@ -1,0 +1,292 @@
+"""Deterministic split and preference indices for reviewed/auto-labeled windows.
+
+This module only references windows; it never moves an action to another window's
+observation. ``same_context_action`` records equality of the supplied context
+keys, not proof of equality of hidden simulator/controller state.
+"""
+
+from collections import Counter, defaultdict, deque
+import hashlib
+import json
+import math
+import random
+
+
+SPLITS = ("train", "validation", "test")
+
+
+def _identifier(value, name):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("{} must be a nonempty string".format(name))
+    return value
+
+
+def _integer(value, name, minimum=None):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("{} must be an integer".format(name))
+    if minimum is not None and value < minimum:
+        raise ValueError("{} must be >= {}".format(name, minimum))
+    return value
+
+
+def _digest(*parts):
+    data = json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
+def _rng(seed, *parts):
+    return random.Random(int(_digest(seed, *parts), 16))
+
+
+def assign_splits(groups, train_fraction=0.7, validation_fraction=0.1, seed=7):
+    """Shuffle distinct groups within each scene, then floor train/validation.
+
+    Input order and repeated group records do not affect the assignment. A group
+    identifier must belong to exactly one scene. The remaining groups are test.
+    """
+    _integer(seed, "seed")
+    for name, value in (("train_fraction", train_fraction),
+                        ("validation_fraction", validation_fraction)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("{} must be a finite fraction in [0, 1]".format(name))
+        if not math.isfinite(value) or not 0 <= value <= 1:
+            raise ValueError("{} must be a finite fraction in [0, 1]".format(name))
+    if train_fraction + validation_fraction > 1:
+        raise ValueError("train_fraction + validation_fraction must be <= 1")
+    scenes, owners = defaultdict(set), {}
+    for row in groups:
+        group = _identifier(row["split_group_id"], "split_group_id")
+        scene = _identifier(row["scene_id"], "scene_id")
+        if group in owners and owners[group] != scene:
+            raise ValueError("split_group_id {!r} belongs to multiple scenes".format(group))
+        owners[group] = scene
+        scenes[scene].add(group)
+    result = {}
+    for scene in sorted(scenes):
+        identifiers = sorted(scenes[scene])
+        _rng(seed, "split", scene).shuffle(identifiers)
+        n_train = math.floor(len(identifiers) * train_fraction)
+        n_validation = math.floor(len(identifiers) * validation_fraction)
+        for index, group in enumerate(identifiers):
+            result[group] = ("train" if index < n_train else
+                             "validation" if index < n_train + n_validation else "test")
+    return result
+
+
+def _validate_windows(windows):
+    rows, seen, groups, trajectories = [], set(), {}, {}
+    required = ("window_id", "source_id", "trajectory_id", "scene_id",
+                "split_group_id", "phase", "window_target_object")
+    for original in windows:
+        row = dict(original)
+        for name in required:
+            _identifier(row[name], name)
+        if row["window_id"] in seen:
+            raise ValueError("Duplicate window_id: {}".format(row["window_id"]))
+        seen.add(row["window_id"])
+        if row["split"] not in SPLITS:
+            raise ValueError("split must be train, validation or test")
+        weight = row["label_weight"]
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+            raise ValueError("label_weight must be finite and nonnegative")
+        if not math.isfinite(weight) or weight < 0:
+            raise ValueError("label_weight must be finite and nonnegative")
+        row["label_weight"] = float(weight)
+        context = row["context_key"]
+        if context is not None and not isinstance(context, str):
+            raise ValueError("context_key must be a string or None")
+        group, scene, split = row["split_group_id"], row["scene_id"], row["split"]
+        if group in groups and groups[group] != (scene, split):
+            raise ValueError("split_group_id {!r} crosses scene or split".format(group))
+        groups[group] = (scene, split)
+        trajectory = (row["source_id"], row["trajectory_id"])
+        owner = (scene, group, split)
+        if trajectory in trajectories and trajectories[trajectory] != owner:
+            raise ValueError("Trajectory {!r} crosses scene, group or split".format(trajectory))
+        trajectories[trajectory] = owner
+        rows.append(row)
+    return sorted(rows, key=lambda row: row["window_id"])
+
+
+def _trajectory_candidates(pool, excluded, rng):
+    """Yield distinct windows, rotating trajectories before reusing a trajectory."""
+    trajectories = sorted(trajectory for trajectory in pool if trajectory != excluded)
+    rng.shuffle(trajectories)
+    queue = deque(trajectories)
+    remaining = {}
+    while queue:
+        trajectory = queue.popleft()
+        if trajectory not in remaining:
+            candidates = sorted(pool[trajectory], key=lambda row: row["window_id"])
+            rng.shuffle(candidates)
+            remaining[trajectory] = candidates
+        candidates = remaining[trajectory]
+        yield candidates.pop()
+        if candidates:
+            queue.append(trajectory)
+
+
+def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives=2, seed=7):
+    """Return match rows, bounded preference rows and a JSON-serializable report.
+
+    Only training trajectories establish active classes. Catalog membership alone
+    does not provide positive coverage. Each active window produces one positive
+    and all active-class negatives; cross-trajectory pairs preserve both windows.
+    """
+    _integer(seed, "seed")
+    _integer(min_train_trajectories, "min_train_trajectories", 1)
+    _integer(max_cross_negatives, "max_cross_negatives", 0)
+    rows = _validate_windows(windows)
+    for scene, catalog in catalogs.items():
+        _identifier(scene, "catalog scene_id")
+        prompt_owners = {}
+        for target, prompt in catalog.items():
+            _identifier(target, "catalog object_id")
+            _identifier(prompt, "scoring_prompt")
+            if prompt in prompt_owners:
+                raise ValueError("{}: objects {!r} and {!r} have the same scoring_prompt".format(
+                    scene, prompt_owners[prompt], target))
+            prompt_owners[prompt] = target
+    train_trajectories = defaultdict(lambda: defaultdict(set))
+    for row in rows:
+        if row["split"] == "train":
+            train_trajectories[row["scene_id"]][row["window_target_object"]].add(
+                (row["source_id"], row["trajectory_id"]))
+    scenes = sorted(set(catalogs) | {row["scene_id"] for row in rows})
+    active = {
+        scene: sorted(target for target in catalogs.get(scene, {})
+                      if len(train_trajectories[scene][target]) >= min_train_trajectories)
+        for scene in scenes
+    }
+    supported = [row for row in rows if row["window_target_object"] in active[row["scene_id"]]]
+    matches, pairs, match_ids = [], [], {}
+    for row in supported:
+        for target in active[row["scene_id"]]:
+            match_id = "match_" + _digest(row["window_id"], target)[:24]
+            match_ids[(row["window_id"], target)] = match_id
+            matches.append({
+                "match_id": match_id, "window_id": row["window_id"],
+                "split": row["split"], "scene_id": row["scene_id"],
+                "scoring_object_id": target, "scoring_prompt": catalogs[row["scene_id"]][target],
+                "match_label": int(target == row["window_target_object"]),
+                "label_weight": row["label_weight"],
+            })
+
+    def add_pair(kind, positive, negative, positive_target, negative_target):
+        positive_id = match_ids[(positive["window_id"], positive_target)]
+        negative_id = match_ids[(negative["window_id"], negative_target)]
+        pairs.append({
+            "pair_id": "pair_" + _digest(kind, positive_id, negative_id)[:24],
+            "pair_type": kind, "split": positive["split"], "scene_id": positive["scene_id"],
+            "positive_match_id": positive_id, "negative_match_id": negative_id,
+            "positive_window_id": positive["window_id"], "negative_window_id": negative["window_id"],
+        })
+
+    pools = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+    for row in supported:
+        own_target = row["window_target_object"]
+        for target in active[row["scene_id"]]:
+            if target != own_target:
+                add_pair("instruction_swap", row, row, own_target, target)
+        context = (row["scene_id"], row["split"], row["phase"])
+        pools[context][own_target][(row["source_id"], row["trajectory_id"])].append(row)
+
+    for row in supported:
+        if max_cross_negatives == 0:
+            break
+        context = (row["scene_id"], row["split"], row["phase"])
+        trajectory = (row["source_id"], row["trajectory_id"])
+        own_target = row["window_target_object"]
+        targets = sorted(target for target, pool in pools[context].items()
+                         if target != own_target and any(key != trajectory for key in pool))
+        _rng(seed, "targets", row["window_id"]).shuffle(targets)
+        queues = {
+            target: _trajectory_candidates(pools[context][target], trajectory,
+                                           _rng(seed, "candidates", row["window_id"], target))
+            for target in targets
+        }
+        target_queue = deque(targets)
+        sampled = 0
+        while target_queue and sampled < max_cross_negatives:
+            target = target_queue.popleft()
+            negative = next(queues[target], None)
+            if negative is None:
+                continue
+            same_context = (bool(row["context_key"]) and row["context_key"] == negative["context_key"]
+                            and row["split_group_id"] == negative["split_group_id"])
+            kind = "same_context_action" if same_context else "cross_trajectory"
+            add_pair(kind, row, negative, own_target, own_target)
+            target_queue.append(target)
+            sampled += 1
+
+    by_scene = {}
+    warnings = []
+    for scene in scenes:
+        scene_rows = [row for row in rows if row["scene_id"] == scene]
+        observed = {row["window_target_object"] for row in scene_rows}
+        report_targets = sorted(observed | set(catalogs.get(scene, {})))
+        unsupported = Counter(row["window_target_object"] for row in scene_rows
+                              if row["window_target_object"] not in active[scene])
+        split_counts = {}
+        for split in SPLITS:
+            split_rows = [row for row in scene_rows if row["split"] == split]
+            # Count the supplied windows before active-class exclusion, including
+            # rare targets whose missing coverage may justify further collection.
+            trajectory_sets, initial_state_sets = defaultdict(set), defaultdict(set)
+            for row in split_rows:
+                target = row["window_target_object"]
+                trajectory_sets[target].add((row["source_id"], row["trajectory_id"]))
+                initial_state_sets[target].add(row["split_group_id"])
+            eligible = sum(row["window_target_object"] in active[scene] for row in split_rows)
+            observed_targets = sorted({row["window_target_object"] for row in split_rows})
+            supported_targets = sorted(set(observed_targets) & set(active[scene]))
+            split_counts[split] = {
+                "input_windows": len(split_rows), "supported_windows": eligible,
+                "observed_objects": observed_targets, "supported_objects": supported_targets,
+                "trajectory_counts_by_target": {target: len(trajectory_sets[target]) for target in report_targets},
+                "initial_state_counts_by_target": {target: len(initial_state_sets[target]) for target in report_targets},
+            }
+            if not split_rows:
+                warnings.append("{}: {} has no labeled windows".format(scene, split))
+            elif not eligible:
+                warnings.append("{}: {} has no active-class windows".format(scene, split))
+            elif len(supported_targets) < 2 and len(active[scene]) >= 2:
+                warnings.append("{}: {} covers only one active target; no between-target action pairs".format(
+                    scene, split))
+        by_scene[scene] = {
+            "catalog_objects": sorted(catalogs.get(scene, {})), "active_objects": active[scene],
+            "train_trajectory_counts": {target: len(train_trajectories[scene][target])
+                                        for target in report_targets},
+            "train_initial_state_counts": dict(split_counts["train"]["initial_state_counts_by_target"]),
+            "unsupported_windows_by_target": dict(sorted(unsupported.items())),
+            "split_counts": split_counts,
+        }
+        if len(active[scene]) < 2:
+            warnings.append("{}: only {} active class(es); no target-contrast preference pairs".format(
+                scene, len(active[scene])))
+        if unsupported:
+            warnings.append("{}: {} windows excluded because their target is not active".format(
+                scene, sum(unsupported.values())))
+    if not rows:
+        warnings.append("No labeled windows were supplied")
+    pair_counts = Counter(pair["pair_type"] for pair in pairs)
+    report = {
+        "active_objects": active, "scenes": by_scene,
+        "counts": {
+            "input_windows": len(rows), "supported_windows": len(supported),
+            "unsupported_windows": len(rows) - len(supported), "matches": len(matches), "pairs": len(pairs),
+            "instruction_swap_pairs": pair_counts["instruction_swap"],
+            "cross_trajectory_pairs": pair_counts["cross_trajectory"],
+            "same_context_action_pairs": pair_counts["same_context_action"],
+        },
+        "split_counts": {split: {
+            "input_windows": sum(row["split"] == split for row in rows),
+            "supported_windows": sum(row["split"] == split for row in supported),
+            "matches": sum(row["split"] == split for row in matches),
+            "pairs": sum(row["split"] == split for row in pairs),
+        } for split in SPLITS},
+        "parameters": {"min_train_trajectories": min_train_trajectories,
+                       "max_cross_negatives": max_cross_negatives, "seed": seed},
+        "warnings": warnings,
+    }
+    return matches, pairs, report

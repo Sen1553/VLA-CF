@@ -216,6 +216,10 @@ with h5py.File(path, "r") as f:
 
 这些是**未标注的候选窗口**。索引保留原始 `collection_prompt`、来源、`split_group_id` 和明确命名的 `trajectory_picked_object_id`；`window_target_object`、`scoring_prompt`、`match_label` 初始为 `null`，`label_status=unreviewed`。还记录首次 pick 帧、实际轨迹结束帧和 `post_pick_steps`；旧文件的首次 pick 帧从 `pick_end_observation_index` 读取。启用完成查询模式时，最后一个完整窗口可能跨越首次 pick 时刻，包含少量 post-pick 动作。先按 `split_group_id` 分组划分训练/验证，再做操作阶段筛选、尝试归因和指令重标。不能把轨迹首次抓取结果直接当成全部窗口的标签。JSONL 的 `source_file` 为生成时的绝对路径；跨机器移动数据后需更新路径或在目标机器重建索引。
 
+## 自动构造偏好训练索引
+
+采集完成后，运行 `eval/build_pick_preferences.py` 即可直接从 HDF5 完成按初态划分、保守窗口标注、换指令及跨轨迹配对，无需先单独导出候选窗口。原 HDF5 保持只读。具体命令、标签边界和训练读取方式见 [离线偏好数据处理说明](build_pick_preferences.md)。
+
 ## 读取和查看 HDF5
 
 独立脚本 `eval/inspect_pick_data.py` 只读打开文件，不需要启动 π0.5、LIBERO 或 MuJoCo。
