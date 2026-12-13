@@ -167,6 +167,11 @@ def pool_prefix_tokens(prefix_output, prefix_mask, *, camera_count=3, pool_grid=
 
 def _dependencies():
     try:
+        # Match openpi-cf/scripts/serve_policy.py: loading checkpoint/data-loader
+        # native dependencies after model/tokenizer imports can segfault on Linux.
+        # Keep this lazy so importing the encoder or requesting --help stays light.
+        import openpi.training.checkpoints  # noqa: F401
+
         import jax
         import jax.numpy as jnp
         from openpi.models import model as model_module

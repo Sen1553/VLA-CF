@@ -27,6 +27,15 @@ uv pip install --python openpi-cf/.venv/bin/python -r pick_scorer/requirements.t
 
 沿用 openpi 的 JAX/Flax/CUDA 依赖，不需要额外安装 CLIP 或 PyTorch 训练框架。本目录评分头使用 JAX。checkpoint 必须是该仓库可加载的 π0.5 **JAX checkpoint**，包含 `params/`、`assets/`；建议使用采集时同一份 LIBERO 权重。
 
+如果导出启动时直接出现“段错误（核心已转储）”，可先在独立进程中检查依赖导入，无需加载权重：
+
+```bash
+openpi-cf/.venv/bin/python -X faulthandler -u -c \
+  'import pick_scorer.export_features; from pick_scorer.encoder import _dependencies; _dependencies(); print("OpenPI imports OK")'
+```
+
+本机曾复现 OpenPI 原生依赖的导入顺序导致 `SIGSEGV`：先加载模型/tokenizer，再加载 checkpoint/data-loader 依赖会崩溃。编码器已与 `openpi-cf/scripts/serve_policy.py` 保持一致，在模型导入前预加载 checkpoint 依赖。若上述检查通过但实际导出仍崩溃，使用 `python -X faulthandler -u -m pick_scorer.export_features ...` 记录后续崩溃位置，继续区分权重加载与首次编码阶段的问题。
+
 ## 1. 导出训练与验证特征
 
 先确认以下两个位置存在：
@@ -44,6 +53,14 @@ datasets/libero_cf_pick/object04_whole_preferences/manifest.json
 openpi-cf/.venv/bin/python -m pick_scorer.export_features \
   --preferences-dir datasets/libero_cf_pick/object04_whole_preferences \
   --checkpoint-dir /path/to/pi05_libero_checkpoint \
+  --config-name pi05_libero \
+  --output datasets/libero_cf_pick/object04_pi05_trainval_features.hdf5
+```
+
+```bash
+openpi-cf/.venv/bin/python -m pick_scorer.export_features \
+  --preferences-dir datasets/libero_cf_pick/object04_whole_preferences \
+  --checkpoint-dir /home/sen/.cache/openpi/openpi-assets/checkpoints/pi05_libero \
   --config-name pi05_libero \
   --output datasets/libero_cf_pick/object04_pi05_trainval_features.hdf5
 ```
