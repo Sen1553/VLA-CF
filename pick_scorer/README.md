@@ -2,12 +2,14 @@
 
 本目录接收 `build_pick_preferences.py` 的输出，实现特征导出、偏好训练、验证、断点恢复和动作梯度计算。原始 HDF5、偏好索引以及 π0.5 权重保持只读。
 
+**Object04 当前推荐流程** 见 [早期窗口、无本体评分头与 Flow Matching 引导](selection_guide.md)。从原始 HDF5 重建索引后，使用同一份新版 `openpi-cf` 导出特征、训练并启动专用引导服务。梯度和仿真回放见 [验证指南](../eval/pick_guidance_validation.md)。
+
 ## 模型与输入
 
 分两步运行，提取特征时直接加载 π0.5 checkpoint，不需要启动 WebSocket 服务。
 
 1. **冻结 π0.5 backbone。** 使用当前仓库 `pi05_libero` 的输入变换，将主视角、腕部视角和每条样本的 `scoring_prompt` 送入 PaliGemma，取得图像与语言交互后的最后一层 prefix hidden states。同窗口换指令会重新编码。这里不调用动作采样或 action expert。
-2. **训练动作评分头。** 输入冻结的上下文特征、当前 `state(8)`、实际执行的 `actions(5,7)`，输出一个标量。默认使用宽度 128、4 个注意力头、2 层 self/cross attention；动作位置编码保留 5 步的顺序。
+2. **训练动作评分头。** 默认输入冻结的上下文特征、当前 `state(8)`、实际执行的 `actions(5,7)`，输出一个标量。指定 `--state-mode none` 可去掉本体状态分支。默认使用宽度 128、4 个注意力头、2 层 self/cross attention，动作位置编码保留 5 步的顺序。
 
 默认每个相机的 16×16 patch tokens 池化为 8×8，语言有效 tokens 均值池化为 1 个。总长度为 193：主视角 64、腕部 64、无效右腕占位 64、语言 1；无效右腕始终使用 false mask。图像沿用采集方向，不再次翻转。
 
@@ -35,6 +37,44 @@ openpi-cf/.venv/bin/python -X faulthandler -u -c \
 ```
 
 本机曾复现 OpenPI 原生依赖的导入顺序导致 `SIGSEGV`：先加载模型/tokenizer，再加载 checkpoint/data-loader 依赖会崩溃。编码器已与 `openpi-cf/scripts/serve_policy.py` 保持一致，在模型导入前预加载 checkpoint 依赖。若上述检查通过但实际导出仍崩溃，使用 `python -X faulthandler -u -m pick_scorer.export_features ...` 记录后续崩溃位置，继续区分权重加载与首次编码阶段的问题。
+
+## Object04 单目标轨迹过滤和本体状态对照
+
+从原始 HDF5 [重建偏好索引](../eval/build_pick_preferences.md)后，仅生成 `instruction_swap` 和 `cross_trajectory`。其他物体一旦出现抓握证据，该轨迹的全部窗口都会被排除。检查 `report.json` 的 `episode_exclusions` 和各划分的目标覆盖，再开始训练。此次重建会改变索引指纹，需导出一次新特征。只切换 `--state-mode` 并保持索引不变时，两次训练共用同一缓存。
+
+以下是可独立运行的一组命令。先在装有 `tyro` 和 `h5py` 的采集环境运行离线处理，已有同名输出时请更换路径。
+
+```bash
+python eval/build_pick_preferences.py \
+  --args.hdf5_path datasets/libero_cf_pick/object04_whole_complete.hdf5 \
+  --args.output_dir datasets/libero_cf_pick/object04_whole_preferences_filtered
+```
+
+进入 openpi 环境后，在仓库根目录执行。两次从头训练使用相同特征、随机种子、动作和配对配置。该示例只评估 validation。
+
+```bash
+PREF=datasets/libero_cf_pick/object04_whole_preferences_filtered
+FEAT=datasets/libero_cf_pick/object04_pi05_filtered_trainval_features.hdf5
+python -m pick_scorer.export_features --preferences-dir "$PREF" \
+  --checkpoint-dir /home/sen/.cache/openpi/openpi-assets/checkpoints/pi05_libero \
+  --config-name pi05_libero --output "$FEAT"
+
+for MODE in full none
+do
+  RUN="outputs/pick_scorer/object04_filtered_state_$MODE"
+  python -m pick_scorer.train --state-mode "$MODE" --seed 7 \
+    --preferences-dir "$PREF" --features "$FEAT" --output-dir "$RUN"
+  python -m pick_scorer.evaluate --preferences-dir "$PREF" --features "$FEAT" \
+    --checkpoint "$RUN/best.npz" --split validation --output "$RUN/normal.json"
+  python -m pick_scorer.evaluate --preferences-dir "$PREF" --features "$FEAT" \
+    --checkpoint "$RUN/best.npz" --split validation --ablate-actions --output "$RUN/masked.json"
+  python -m pick_scorer.compare --full "$RUN/normal.json" --ablated "$RUN/masked.json"
+done
+```
+
+`--state-mode full` 是原有默认配置。旧 checkpoint 沿用该配置。选择 `none` 后不创建本体投影层，评分和动作梯度不使用传入的 state 数值。为兼容现有接口，原始文件、缓存和调用参数仍保留 state。训练检查缓存元数据中 `discrete_state_input=False`，防止状态通过语言 token 进入模型。当前 `pi05_libero` 满足这一条件。评估从 checkpoint 读取配置，续训无本体模型时仍需传入 `--state-mode none`。
+
+比较两个训练目录各自的 `normal.json`，判断去掉本体分支对离线排序的影响。每个目录内部再比较正常评估和屏蔽动作评估。如果无本体模型屏蔽动作后表现仍接近原值，主视角里的夹爪位置或腕部图像里的物体可能已经足够完成排序。还可以单独训练 `--state-mode none --action-mode none` 的纯视觉语言对照。离线排序无法单独说明动作梯度能改善在线抓取。
 
 ## 1. 导出训练与验证特征
 
@@ -65,7 +105,7 @@ openpi-cf/.venv/bin/python -m pick_scorer.export_features \
   --output datasets/libero_cf_pick/object04_pi05_trainval_features.hdf5
 ```
 
-默认导出 `train validation`，当前这批数据应有 **1,086 个 match**（952 train、134 validation）。每个 match 独立编码，首次 JAX 编译可能较慢。导出会验证源 HDF5 SHA256，并扫描 checkpoint 的权重与归一化资产来记录内容标识；输出路径必须不存在。中断文件不会标记为 complete，需要使用新路径重新导出。
+默认导出 `train validation`。旧版 Object04 索引有 **1,086 个 match**（952 train、134 validation），重新过滤后的数量以新索引为准。每个 match 独立编码，首次 JAX 编译可能较慢。导出会验证源 HDF5 SHA256，并扫描 checkpoint 的权重与归一化资产来记录内容标识。输出路径必须不存在。中断文件不会标记为 complete，需要使用新路径重新导出。
 
 缓存保留 `match_ids/window_ids/splits/context/context_mask/state/actions`。context 为 float16，训练时转 float32；state/actions 为 float32。缓存绑定整套偏好索引的指纹。参数或资产文件在加载期间发生变化会报错。
 
@@ -90,6 +130,8 @@ pair_type → (scene, 正侧目标类别) → phase → 正侧轨迹 → 正侧�
 
 当前两种 pair_type 的总采样权重各为 0.5，同一类型内 BBQ/salad 总权重各半。这是概率平衡，不保证每个 mini-batch 的个数完全相同。相同轨迹切出更多窗口或给正窗口增加更多负例，都不会自动放大其所属层级的总权重。
 
+新版索引的 `phase_sampling_weights` 对目标选择、接近、抓取前、抓取分别请求 45%、35%、15%、5% 的抽样概率。某阶段不存在或正窗口过少时，其余阶段分摊剩余概率。每个正窗口的概率上限是同类组内均匀抽取窗口时的 3 倍。实际期望值见 `run.json` 的 `phase_sampling.expected`，各轮计数见 `history.jsonl` 的 `sampled_phase_counts`。旧索引没有这个字段时仍使用原先的分层均衡采样。
+
 损失为 Bradley–Terry 排序损失：
 
 ```text
@@ -100,6 +142,16 @@ mean(pair_weight * softplus(-(positive_score - negative_score)))
 `pair_weight` 取两侧较小的 `label_weight`，保留已有 grasp=0.5 的弱监督权重。`instruction_swap` 两侧共享同一窗口、使用不同的指令条件特征；`cross_trajectory` 两侧始终使用各自观测、state 和动作。没有将负侧动作接到正侧观测上。
 
 ## 3. 看哪些指标
+
+终端默认只显示简洁摘要，完整分组与来源字段继续保存在 JSON 中。训练每轮显示 `train_objective`、`val_bal_acc`、`val_bal_loss`、早停等待轮数及 BEST 标记：
+
+| 终端名称 | 原 JSON 字段 | 含义 |
+| --- | --- | --- |
+| `train_objective` | `history.jsonl` 的 `train_loss` | 均衡采样后的优化目标，包含弱标签权重与分数正则 |
+| `val_bal_acc` / balanced accuracy | `macro_type_target_accuracy` | 类型×目标等权的偏好排序准确率 |
+| `val_bal_loss` / balanced loss | `macro_type_target_loss` | 类型×目标等权的未加权偏好排序损失 |
+
+训练目标和验证 loss 的采样/权重/正则不同，不应直接比较两者绝对大小。验证准确率达到 100% 表示现有偏好对全部排对，不表示抓取成功率为 100%，也不证明模型需要动作输入。
 
 训练只使用 train 更新参数，validation 选择 best 和早停，**不会自动评估 test**。输出目录包含：
 
@@ -117,7 +169,7 @@ mean(pair_weight * softplus(-(positive_score - negative_score)))
 
 同时保留总体 pair accuracy、各 pair_type、各目标、各 phase 和按正侧初态分组的指标。初态指标是描述性汇总，交叉对的负侧仍可能来自另一个初态。评估不重采样、不套训练的置信度权重；不同子集的计数同时保留。
 
-当前验证集的 salad 只覆盖一个初态，指标仍会波动。`instruction_swap` 的原始 accuracy 不能单独作为效果判断：固定偏好 BBQ 的规则在这批验证数据上约为 79.1%。
+旧版 Object04 验证集的 salad 只覆盖一个初态，固定偏好 BBQ 的规则在这批数据上的 `instruction_swap` 原始 accuracy 约为 79.1%。重新筛选后请按新索引核查初态和类别分布。
 
 ## 4. 恢复训练
 
@@ -148,6 +200,21 @@ openpi-cf/.venv/bin/python -m pick_scorer.evaluate \
 ```
 
 该选项把归一化后的动作特征置零，是推理扰动诊断。更完整的“只看观测”对照应另建输出目录，用 `train --action-mode none` 从头训练；模型会保留图像、语言和 state，但完全移除动作数值输入。这两种检查不能互相替代。
+
+评估默认显示主要指标和两类配对的简表，按配对类型展示的指标也对目标类别等权。完整 JSON 仍写入 `--output`；需要在终端打印全部字段时追加 `--verbose-json`。摘要明确区分“训练模式 full”和“评估时动作屏蔽”，避免把消融结果的 `action_mode=full` 误读为没有执行消融。
+
+已有正常和消融评估文件时，可以直接比较，无需重新运行模型：
+
+```bash
+RUN="outputs/pick_scorer/object04_pi05_no_triton_check"  # 改为实际训练输出目录
+python -m pick_scorer.compare \
+  --full "$RUN/validation_best.json" \
+  --ablated "$RUN/validation_best_without_actions.json"
+```
+
+对比命令只需要 Python 标准库。准确率差按百分点显示，方向是“正常−屏蔽动作”；loss 差也按“正常−屏蔽动作”计算，正值表示屏蔽后 loss 更低。旧 JSON 可以读取；如果缺少 checkpoint 内容指纹，会说明身份校验的范围，不能仅凭相同 epoch 证明两个文件使用同一份权重。新评估文件额外记录 checkpoint、偏好索引和 pair 集合的指纹，比较时拒绝不一致的输入。
+
+如果两次排序准确率相同且消融 loss 不更差，当前评估没有体现动作输入的排序收益；这不等于证明所有动作梯度为零或在线引导无效。当前 `instruction_swap` 可通过观测与指令匹配完成，`cross_trajectory` 两侧观测也不同，因而都可能由不依赖动作的函数完成。下一步证据应包括独立训练的无动作模型，以及固定观测和指令下、经执行验证的不同候选动作比较。
 
 ## 6. 最终测试（确定配置后显式运行）
 
@@ -188,7 +255,7 @@ grad = scorer.action_gradient(context[None], mask[None], observation["state"][No
 # values: (1,)，grad: (1,5,7)，candidate_actions 为原始控制动作坐标。
 ```
 
-这是对**干净、实际控制动作坐标**的评分梯度。训练没有加入 flow timestep 或含噪动作；后续接入 π0.5 flow matching 时，需要明确去噪动作估计，以及 flow 动作空间到控制动作空间的变换及其链式求导。此接口本身不等于已验证在线引导有效。
+这是对**干净、实际控制动作坐标**的评分梯度。[在线服务](serve_guided.py) 复用当前指令的 π0.5 特征，在去噪动作估计上调用一次 `action_gradient`，再按链式法则映射回策略坐标。在线无需提供其他物体或另一条指令。参见[单指令实验步骤](selection_guide.md)。
 
 ## 工程验证
 

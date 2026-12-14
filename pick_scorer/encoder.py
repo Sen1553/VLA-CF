@@ -241,6 +241,7 @@ class Pi05Encoder:
             return _pool_prefix_impl(hidden, mask[0], len(CAMERA_ORDER), pool_grid, PATCH_GRID, jnp)
 
         self._encode_prefix = nnx_utils.module_jit(types.MethodType(encode_prefix, model))
+        self.policy = policy  # Share the frozen backbone with optional guided inference.
         self._input_transform = policy._input_transform
         self._jax, self._jnp, self._model_module = jax, jnp, model_module
         self._metadata = {

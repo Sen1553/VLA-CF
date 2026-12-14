@@ -14,7 +14,6 @@ def window(identifier, target, scene="scene", split="train", phase="pregrasp", *
         "trajectory_id": "trajectory_" + identifier, "scene_id": scene,
         "split_group_id": scene + "/group_" + identifier, "split": split,
         "phase": phase, "window_target_object": target, "label_weight": 0.7,
-        "context_key": "context_" + identifier,
     }
     row.update(extra)
     return row
@@ -56,6 +55,21 @@ class PreferencePairsTest(unittest.TestCase):
         self.catalogs = {"scene": catalog("a", "b", "c")}
         self.rows = [window("{}{}".format(target, index), target)
                      for target in "abc" for index in range(2)]
+
+    def test_nearby_negative_windows_rotate_without_overriding_shared_initial_state(self):
+        rows = [window(k, k[0], window_start=0) for k in ("a1", "a2", "b1", "b2")]
+        motions = {r["window_id"]: dict(start=[0.001 if r["window_id"] == "b2" else 0.0, 0.0, 0.0],
+                                         grip=[0.0, 0.0], closed=False, objects={"a": [1.0], "b": [0.0]})
+                   for r in rows}
+
+        def negatives():
+            pairs = build_pairs(rows, self.catalogs, motions=motions, max_cross_negatives=1)[1]
+            return [p["negative_window_id"] for p in pairs
+                    if p["pair_type"] == "cross_trajectory" and p["positive_window_id"].startswith("a")]
+
+        self.assertEqual(negatives(), ["b1", "b2"])
+        rows[1]["split_group_id"] = rows[2]["split_group_id"]
+        self.assertEqual(negatives(), ["b1", "b1"])
 
     def test_multiclass_counts_labels_and_bounded_target_rotation(self):
         matches, pairs, report = build_pairs(self.rows, self.catalogs)
@@ -168,19 +182,18 @@ class PreferencePairsTest(unittest.TestCase):
             counts[positive["window_id"]] += 1
         self.assertEqual(set(counts.values()), {2})
 
-    def test_same_context_requires_nonempty_key_and_same_group(self):
-        for same_group, key, expected in ((True, "history", "same_context_action"),
-                                          (True, "", "cross_trajectory"),
-                                          (True, None, "cross_trajectory"),
-                                          (False, "history", "cross_trajectory")):
-            rows = [window("a", "a", context_key=key, split_group_id="scene/g"),
-                    window("b", "b", context_key=key,
-                           split_group_id="scene/g" if same_group else "scene/other")]
-            with self.subTest(same_group=same_group, key=key):
-                _, pairs, _ = build_pairs(rows, self.catalogs, min_train_trajectories=1)
-                action_pairs = [pair for pair in pairs if pair["pair_type"] != "instruction_swap"]
-                self.assertEqual(len(action_pairs), 2)
-                self.assertEqual({pair["pair_type"] for pair in action_pairs}, {expected})
+    def test_shared_context_uses_the_same_cross_trajectory_budget_and_type(self):
+        rows = [window(target, target, split_group_id="scene/g") for target in "abc"]
+        expected = build_pairs(rows, self.catalogs, min_train_trajectories=1, max_cross_negatives=1)
+        for row in rows:
+            row["context_key"] = "shared_history"
+        actual = build_pairs(rows, self.catalogs, min_train_trajectories=1, max_cross_negatives=1)
+        self.assertEqual(actual, expected)
+        _, pairs, report = actual
+        self.assertEqual(Counter(pair["pair_type"] for pair in pairs),
+                         {"instruction_swap": 6, "cross_trajectory": 3})
+        self.assertEqual({name: count for name, count in report["counts"].items() if name.endswith("_pairs")},
+                         {"instruction_swap_pairs": 6, "cross_trajectory_pairs": 3})
 
     def test_excludes_other_targets_from_the_same_trajectory(self):
         rows = [window("a", "a", trajectory_id="shared", split_group_id="scene/g"),

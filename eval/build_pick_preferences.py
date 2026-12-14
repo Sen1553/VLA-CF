@@ -19,11 +19,13 @@ import numpy as np
 if __package__:
     from .pick_action_windows import build_window_index
     from .pick_preference_pairs import assign_splits, build_pairs
-    from .pick_window_labels import LABEL_VERSION, LabelConfig, annotate_episode
+    from .pick_window_labels import LABEL_VERSION, LabelConfig, annotate_episode_with_audit
+    from .pick_target_selection import SelectionConfig, select_target_windows
 else:
     from pick_action_windows import build_window_index
     from pick_preference_pairs import assign_splits, build_pairs
-    from pick_window_labels import LABEL_VERSION, LabelConfig, annotate_episode
+    from pick_window_labels import LABEL_VERSION, LabelConfig, annotate_episode_with_audit
+    from pick_target_selection import SelectionConfig, select_target_windows
 
 
 SCHEMA = "libero_cf_pick_preferences_v1"
@@ -45,6 +47,7 @@ class Args:
     max_windows_per_trajectory_phase: int = 4
     # Conservative geometry rules for weak window attribution.
     label: LabelConfig = dataclasses.field(default_factory=LabelConfig)
+    selection: SelectionConfig = dataclasses.field(default_factory=SelectionConfig)
 
 
 def _text(value):
@@ -85,42 +88,6 @@ def _catalog(group):
     return catalog
 
 
-def _context_key(group, start):
-    """Conservatively identify equal recorded history and current context.
-
-    No future observation, current candidate action, or target label is included.
-    Equality is NOT a claim of a complete controller/RNG checkpoint.
-    """
-    required = ("source_init_state", "states", "obs/joint_states", "obs/eef_quat",
-                "label_evidence/object_positions", "label_evidence/object_quaternions_wxyz")
-    if any(name not in group for name in required):
-        return None
-    if "model_file" not in group.attrs or "controller_config_json" not in group.attrs:
-        return None
-    digest = hashlib.sha256()
-
-    def add(name, value):
-        if isinstance(value, np.ndarray):
-            array = np.ascontiguousarray(value)
-            payload = str((array.shape, array.dtype.str)).encode("ascii") + array.tobytes()
-        else:
-            payload = str(value).encode("utf-8")
-        digest.update(name.encode("utf-8") + len(payload).to_bytes(8, "little") + payload)
-
-    for name in ("split_group_id", "model_file", "controller_config_json", "env_seed"):
-        add(name, group.attrs.get(name, "unrecorded"))
-    config = json.loads(_text(group.file.attrs.get("config_json", "{}")))
-    add("num_steps_wait", config.get("num_steps_wait", "unrecorded"))
-    add("start", start)
-    add("source_init_state", group["source_init_state"][:])
-    add("history_actions", group["actions"][:start])
-    add("object_names", json.dumps([_text(x) for x in group["object_names"][:]]))
-    for name in ("image", "wrist_image", "state", "states", "obs/joint_states", "obs/eef_quat",
-                 "label_evidence/object_positions", "label_evidence/object_quaternions_wxyz"):
-        add(name, group[name][start])
-    return digest.hexdigest()
-
-
 def _write_json(path, value):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
@@ -139,6 +106,7 @@ def _counts(rows, field):
 
 def build_pick_preferences(args: Args):
     args.label.validate()
+    args.selection.validate()
     if args.window_length < 1 or args.min_train_trajectories < 1 or args.max_cross_negatives < 0:
         raise ValueError("Invalid window length, class coverage threshold or negative count")
     if args.max_windows_per_trajectory_phase < 0:
@@ -206,27 +174,40 @@ def build_pick_preferences(args: Args):
                     "end_reason": _text(group.attrs.get("end_reason", "unknown")),
                     "actual_picked_object_id": _text(group.attrs.get("actual_picked_object_id", "")),
                     "eligible": eligible, "candidate_windows": len(grouped[name]),
+                    "exclusion_reason": None, "other_grasps": [],
                 })
 
     splits = assign_splits(episodes, args.train_fraction, args.validation_fraction, args.seed)
+    episode_index = {}
     for row in episodes:
         row["split"] = splits[row["split_group_id"]]
+        episode_index[row["source_id"], row["trajectory_id"]] = row
     annotations = []
+    motions = {} if args.selection.enabled else None
     for path, source in zip(paths, sources):
         with h5py.File(path, "r") as handle:
             for name, candidates in candidates_by_source[source["source_id"]].items():
-                if not candidates:
+                episode = episode_index[source["source_id"], name]
+                if not episode["eligible"]:
                     continue
                 group = handle["data/" + name]
-                labeled = annotate_episode(group, candidates, catalogs[_text(group.attrs["scene_id"])], args.label)
+                labeled, audit = annotate_episode_with_audit(
+                    group, candidates, catalogs[episode["scene_id"]], args.label, motion_by_id=motions)
+                episode.update(audit)
+                if audit["exclusion_reason"]:
+                    episode["eligible"] = False
                 for row in labeled:
-                    row["split"] = splits[row["split_group_id"]]
-                    row["context_key"] = (_context_key(group, row["window_start"])
-                                          if row["label_status"] == "auto_labeled" else None)
+                    row["split"] = episode["split"]
                     row["selected_for_training"] = False
                 annotations.extend(labeled)
     annotations.sort(key=lambda row: row["window_id"])
 
+    selection_report = None
+    if args.selection.enabled:
+        selection_report = select_target_windows(
+            annotations, motions, args.selection, min_progress=args.label.min_approach_progress,
+            min_train_trajectories=args.min_train_trajectories,
+            window_limit=args.max_windows_per_trajectory_phase, max_cross_negatives=args.max_cross_negatives)
     buckets = defaultdict(list)
     for row in annotations:
         if row["label_status"] == "auto_labeled":
@@ -240,33 +221,38 @@ def build_pick_preferences(args: Args):
             bucket[index]["selected_for_training"] = True
     selected = [row for row in annotations if row["selected_for_training"]]
     matches, pairs, pair_report = build_pairs(selected, catalogs, args.min_train_trajectories,
-                                             args.max_cross_negatives, args.seed)
+                                             args.max_cross_negatives, args.seed, motions=motions)
     for row in episodes:
-        own = [window for window in annotations if window["source_id"] == row["source_id"]
-               and window["trajectory_id"] == row["trajectory_id"]]
-        row["auto_labeled_windows"] = sum(window["label_status"] == "auto_labeled" for window in own)
-        row["selected_windows"] = sum(window["selected_for_training"] for window in own)
+        row.update(auto_labeled_windows=0, selected_windows=0)
+    for window in annotations:
+        episode = episode_index[window["source_id"], window["trajectory_id"]]
+        episode["auto_labeled_windows"] += int(window["label_status"] == "auto_labeled")
+        episode["selected_windows"] += int(window["selected_for_training"])
     groups_per_split = Counter(splits.values())
     report = {
         "episodes": len(episodes), "eligible_episodes": sum(row["eligible"] for row in episodes),
         "groups_per_split": {split: groups_per_split[split] for split in ("train", "validation", "test")},
         "episodes_per_split": _counts(episodes, "split"),
         "episode_end_reasons": _counts(episodes, "end_reason"),
+        "episode_exclusions": _counts([row for row in episodes if row["exclusion_reason"]], "exclusion_reason"),
         "candidate_windows": len(annotations),
         "auto_labeled_windows": sum(row["label_status"] == "auto_labeled" for row in annotations),
         "selected_windows": len(selected),
         "abstention_reasons": _counts([row for row in annotations if row["label_status"] == "abstained"], "abstain_reason"),
         "selected_phases": _counts(selected, "phase"),
+        "target_selection": selection_report,
         "pairing": pair_report,
         "warnings": list(pair_report.get("warnings", [])),
     }
     if not selected:
         report["warnings"].append("No rule-supported windows; inspect abstentions before adjusting global rules.")
-    elif not any(row["phase"] in ("approach", "pregrasp") for row in selected):
+    elif not any(row["phase"] in ("target_selection", "approach", "pregrasp") for row in selected):
         report["warnings"].append("Only grasp windows survived; target-choice guidance is not established by these labels.")
     for split in ("train", "validation", "test"):
         if not groups_per_split[split]:
             report["warnings"].append("No initial-state groups in {}".format(split))
+        elif selection_report is not None and not selection_report["links_by_split"].get(split):
+            report["warnings"].append("No paired target-selection windows in {}.".format(split))
     for path in paths:
         stat = path.stat()
         if (stat.st_size, stat.st_mtime_ns) != signatures[str(path)]:
@@ -283,8 +269,11 @@ def build_pick_preferences(args: Args):
         "files": {name: name + ".jsonl" for name in ("episodes", "windows", "matches", "pairs")},
         "report": "report.json",
         "label_semantics": "Weak labels for pick target compatibility; not place success or a calibrated Q value.",
-        "context_semantics": "same_context_action means equal recorded history/context; hidden controller/RNG equality is not proven.",
+        "pair_types": ["instruction_swap", "cross_trajectory"],
     }
+    if args.selection.enabled:
+        manifest["phase_sampling_weights"] = {"target_selection": 0.45, "approach": 0.35,
+                                              "pregrasp": 0.15, "grasp": 0.05}
     output.mkdir(parents=True, exist_ok=False)
     for name, rows in (("episodes", episodes), ("windows", annotations), ("matches", matches), ("pairs", pairs)):
         _write_jsonl(output / (name + ".jsonl"), rows)
@@ -294,9 +283,14 @@ def build_pick_preferences(args: Args):
     print("Output: {}".format(output))
     print("Episodes: {}; eligible: {}; groups: {}".format(
         report["episodes"], report["eligible_episodes"], report["groups_per_split"]))
+    print("Episode exclusions after valid pick: {}".format(report["episode_exclusions"]))
     print("Windows: {} candidates, {} auto-labeled, {} selected".format(
         len(annotations), report["auto_labeled_windows"], len(selected)))
     print("Matches: {}; pairs: {} ({})".format(len(matches), len(pairs), _counts(pairs, "pair_type")))
+    print("Selected phases: {}".format(report["selected_phases"]))
+    if selection_report is not None:
+        print("Target-selection links: {}; recovered windows: {}".format(
+            selection_report["links_by_split"], selection_report["recovered_windows"]))
     for warning in report["warnings"]:
         print("WARNING: " + warning)
     return report

@@ -49,6 +49,8 @@ def evaluate_pairs(params, config, normalization, index, cache, batch_size=16, *
         raise ValueError("No preference pairs in " + index.split)
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
+    if ablate_actions and predict is not None:
+        raise ValueError("Omit custom predict when ablate_actions=True so action masking is guaranteed")
     cache.require_index(index)
     predict = predict or make_predict(config, normalization, ablate_actions)
     records = []

@@ -500,7 +500,13 @@ def _add_evidence(snapshot, detector, *, initial=False, action=None):
     return reason, picked
 
 
-def collect_episode(env, client, initial_state, writer, args, reader_factory):
+def _guidance_query_key(group, step):
+    """Same sampling noise across prompts and policies, independent of rollout order."""
+    tag = "{}/{}/{}".format(group.attrs["split_group_id"], int(group.attrs["repeat_id"]), step)
+    return int.from_bytes(hashlib.sha256(tag.encode("utf-8")).digest()[:4], "big")
+
+
+def collect_episode(env, client, initial_state, writer, args, reader_factory, *, paired_noise=False):
     """Run one natural rollout; preserve failures separately from valid picks."""
     group = writer.group
     try:
@@ -531,6 +537,8 @@ def collect_episode(env, client, initial_state, writer, args, reader_factory):
                            "observation/wrist_image": snapshot["wrist_image"],
                            "observation/state": snapshot["state"],
                            "prompt": group.attrs["collection_prompt"]}
+                if paired_noise:
+                    element["guidance_query_key"] = _guidance_query_key(group, step)
                 chunk = np.asarray(client.infer(element)["actions"])
                 if chunk.ndim == 1:
                     chunk = chunk.reshape(1, -1)
@@ -538,6 +546,9 @@ def collect_episode(env, client, initial_state, writer, args, reader_factory):
                     raise ValueError("Policy actions must be a finite nonempty (H, 7) array")
                 query_limit = min(args.replan_steps, len(chunk))
                 query_id = writer.query(chunk, planned_execution_steps=query_limit)
+                if paired_noise:
+                    group["policy_queries/query_{:06d}".format(query_id)].attrs["guidance_query_key"] = (
+                        element["guidance_query_key"])
                 query_step = 0
             action = chunk[query_step].copy()
             obs, reward, done, _ = env.step(action.tolist())
@@ -614,6 +625,18 @@ def collect_pick_data(args: Args) -> None:
 
     client = main._websocket_client_policy.WebsocketClientPolicy(args.host, args.port)
     server_metadata = client.get_server_metadata()
+    paired_noise = isinstance(server_metadata, dict) and server_metadata.get("guidance_rng") == "per_query_v1"
+    if paired_noise:
+        if args.replan_steps != 5:
+            raise ValueError("Guided pick evaluation requires replan_steps=5")
+        server_scene = server_metadata.get("scene_id")
+        # Only older two-prompt services advertise an instruction whitelist.
+        legacy_prompts = server_metadata.get("guidance_prompts")
+        for _, _, _, spec, _, _, prompt, requested in jobs:
+            source = spec["original_training"]
+            if ((server_scene is not None and server_scene != source["suite"] + "/" + source["task"])
+                    or (legacy_prompts is not None and legacy_prompts.get(requested) != prompt)):
+                raise ValueError("Requested scene, object or prompt differs from the guided scorer")
     policy_mode = main._resolve_policy_mode(server_metadata, args.expected_policy_mode)
     modality = main._resolve_input_modality(server_metadata, args.expected_modality)
     model_name = main._resolve_model_name(server_metadata, args.model_name)
@@ -640,7 +663,7 @@ def collect_pick_data(args: Args) -> None:
             "states_layout": "robosuite flattened MuJoCo state: time,qpos,qvel; not a full controller/RNG checkpoint",
             "action_representation": "OSC_POSE controller command[7]; server output, no extra normalization",
             "label_evidence_usage": "oracle labels only; not policy/Scorer inputs",
-            "policy_rng_recorded": False,
+            "policy_rng_recorded": paired_noise,
         })
         data = handle.create_group("data")
         try:
@@ -677,7 +700,8 @@ def collect_pick_data(args: Args) -> None:
                             })
                             try:
                                 reason = collect_episode(env, client, initial_state, writer, args,
-                                    lambda current_env: SimulatorReader(current_env, args, main.image_tools, main._quat2axisangle))
+                                    lambda current_env: SimulatorReader(current_env, args, main.image_tools, main._quat2axisangle),
+                                    paired_noise=paired_noise)
                             finally:
                                 if args.save_video:
                                     _save_episode_video(group, path.with_name(path.stem + "_videos"))

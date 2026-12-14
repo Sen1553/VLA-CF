@@ -138,6 +138,41 @@ class BuildPickPreferencesTest(unittest.TestCase):
         self.assertEqual({path.name for path in self.output.iterdir()}, {
             "manifest.json", "report.json", "episodes.jsonl", "windows.jsonl", "matches.jsonl", "pairs.jsonl"})
 
+    def test_multiple_grasp_targets_excludes_whole_trajectory_before_pairing(self):
+        with h5py.File(self.source, "r+") as handle:
+            group = handle["data/demo_0"]
+            # Brief grip on ketchup before the milk pick, in the ambiguous prefix.
+            group["actions"][1, 6] = 1.0
+            group["policy_queries/query_000000/actions"][1, 6] = 1.0
+            group["label_evidence/grasp_contact"][2, 1] = True
+        report = self.build()
+        self.assertEqual(report["episode_exclusions"], {"multiple_grasp_targets": 1})
+        self.assertEqual(report["eligible_episodes"], 19)
+        self.assertEqual(report["selected_windows"], 38)
+        self.assertEqual(report["groups_per_split"], {"train": 7, "validation": 1, "test": 2})
+        episodes = {row["trajectory_id"]: row for row in read_rows(self.output, "episodes")}
+        rejected = episodes["demo_0"]
+        self.assertFalse(rejected["eligible"])
+        self.assertEqual(rejected["exclusion_reason"], "multiple_grasp_targets")
+        self.assertEqual(rejected["other_grasps"][0]["object_id"], "ketchup_1")
+        self.assertEqual(rejected["selected_windows"], 0)
+        self.assertEqual(rejected["split"], episodes["demo_1"]["split"])
+        self.assertEqual(episodes["demo_1"]["selected_windows"], 2)
+        windows = read_rows(self.output, "windows")
+        excluded = [row for row in windows if row["trajectory_id"] == "demo_0"]
+        self.assertEqual(len(excluded), 3)
+        for row in excluded:
+            self.assertFalse(row["selected_for_training"])
+            self.assertIsNone(row["window_target_object"])
+            self.assertEqual(row["abstain_reason"], "multiple_grasp_targets")
+        rejected_ids = {row["window_id"] for row in excluded}
+        self.assertTrue(rejected_ids.isdisjoint(row["window_id"] for row in read_rows(self.output, "matches")))
+        pairs = read_rows(self.output, "pairs")
+        self.assertEqual({p["pair_type"] for p in pairs}, {"instruction_swap", "cross_trajectory"})
+        for side in ("positive_window_id", "negative_window_id"):
+            self.assertTrue(rejected_ids.isdisjoint(p[side] for p in pairs))
+        self.assertEqual(len(PreferenceDataset(self.output).pair_ids()), len(pairs))
+
     def test_cross_trajectory_pairs_load_each_sides_own_query_start(self):
         self.build()
         dataset = PreferenceDataset(self.output)

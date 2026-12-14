@@ -121,6 +121,69 @@ class PairIndexTest(unittest.TestCase):
         self.assertAlmostEqual(index.sampling_weights.sum(), 1.0, places=14)
         self.assertTrue(np.all(index.sampling_weights > 0))
 
+    def phase_index(self):
+        self.fixture.manifest["phase_sampling_weights"] = {
+            "target_selection": 0.45, "approach": 0.35, "pregrasp": 0.15, "grasp": 0.05}
+        self.fixture.write()
+        return PairIndex(self.fixture.directory, "train")
+
+    def test_phase_prior_preserves_type_and_target_balance_over_available_phases(self):
+        fixture = self.fixture
+        for phase in ("target_selection", "approach", "pregrasp", "grasp"):
+            fixture.pair(phase, fixture.window(phase, phase=phase))
+        other = fixture.window("other", target="object_b")
+        fixture.pair("other", other)
+        fixture.pair("cross", fixture.windows[1], other, "cross_trajectory")
+        index = self.phase_index()
+        weights = self.weights_by_id(index)
+        for phase, prior in index.phase_sampling["requested"].items():
+            self.assertAlmostEqual(weights[phase], prior / 4)
+        self.assertAlmostEqual(weights["other"], 0.25)
+        self.assertAlmostEqual(weights["cross"], 0.50)
+        self.assertAlmostEqual(index.phase_sampling["expected"]["approach"], 0.75 + 0.35 / 4)
+
+    def test_rare_selection_cap_uses_unique_windows_and_proportional_redistribution(self):
+        fixture = self.fixture
+        early = fixture.window("early", phase="target_selection")
+        for i in range(12):
+            fixture.pair("early_{}".format(i), early)
+        for i in range(19):
+            name = "later_{}".format(i)
+            fixture.pair(name, fixture.window(name, phase="approach" if i < 10 else "grasp"))
+        index = self.phase_index()
+        expected = index.phase_sampling["expected"]
+        self.assertAlmostEqual(expected["target_selection"], 3 / 20)
+        self.assertAlmostEqual(expected["approach"], 0.85 * (0.35 / 0.40))
+        self.assertAlmostEqual(expected["grasp"], 0.85 * (0.05 / 0.40))
+        self.assertNotIn("pregrasp", expected)
+        self.assertAlmostEqual(sum(expected.values()), 1.0)
+        for i in range(12):
+            self.assertAlmostEqual(self.weights_by_id(index)["early_{}".format(i)], 3 / 20 / 12)
+
+    def test_rare_short_trajectory_also_obeys_window_limit(self):
+        fixture = self.fixture
+        fixture.pair("short", fixture.window("short"))
+        for i in range(9):
+            name = "long_{}".format(i)
+            fixture.pair(name, fixture.window(name, trajectory="long", query=i))
+        weights = self.weights_by_id(self.phase_index())
+        self.assertAlmostEqual(weights["short"], 0.3)
+        self.assertAlmostEqual(weights["long_0"], 0.7 / 9)
+
+    def test_invalid_phase_prior_or_paired_common_prefix_is_rejected(self):
+        fixture = self.fixture
+        window = fixture.window("first")
+        fixture.pair("first", window)
+        for prior in ([], {}, {"other": 1}, {"approach": float("nan")}, {"approach": -1}, {"approach": True}):
+            with self.subTest(prior=prior):
+                fixture.manifest["phase_sampling_weights"] = prior
+                fixture.write()
+                with self.assertRaisesRegex(ValueError, "phase_sampling_weights"):
+                    PairIndex(fixture.directory, "train")
+        window["phase"] = "common_prefix"
+        with self.assertRaisesRegex(ValueError, "common_prefix"):
+            self.phase_index()
+
     def test_long_positive_trajectory_has_same_mass_as_short_one(self):
         index = self.hierarchy()
         weights = self.weights_by_id(index)

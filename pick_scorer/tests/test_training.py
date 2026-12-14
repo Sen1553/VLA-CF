@@ -18,12 +18,14 @@ from eval.build_pick_preferences import Args as BuildArgs, build_pick_preference
 from eval.pick_preference_dataset import PreferenceDataset
 from pick_scorer.cache import FeatureCache
 from pick_scorer.checkpoint import load_checkpoint, save_checkpoint
-from pick_scorer.common import preference_fingerprint, read_jsonl
+from pick_scorer.common import file_sha256, preference_fingerprint, read_jsonl
 from pick_scorer.data import PairIndex
+from pick_scorer.engine import evaluate_pairs, make_predict
 from pick_scorer.evaluate import evaluate
 from pick_scorer.inference import PickScorer
 from pick_scorer.model import ScorerConfig, init_params, score, action_gradient
-from pick_scorer.train import Args, train
+from pick_scorer.reporting import pair_fingerprint
+from pick_scorer.train import Args, _validation_warnings, train
 
 
 def synthetic_cache(directory, output):
@@ -34,7 +36,8 @@ def synthetic_cache(directory, output):
     with h5py.File(output, "w") as handle:
         handle.attrs.update(schema="pick_scorer_features_v1", run_status="complete",
                             preferences_fingerprint=preference_fingerprint(directory),
-                            encoder_json=json.dumps({"encoder": "synthetic_test_fixture", "frozen": True}))
+                            encoder_json=json.dumps({"encoder": "synthetic_test_fixture", "frozen": True,
+                                                     "discrete_state_input": False}))
         dtype = h5py.string_dtype()
         for key, field in (("match_ids", "match_id"), ("window_ids", "window_id"), ("splits", "split")):
             handle.create_dataset(key, data=np.asarray([row[field] for row in matches], dtype=dtype))
@@ -78,6 +81,26 @@ class ModelTest(unittest.TestCase):
     def test_observation_only_ablation_has_exactly_zero_action_gradient(self):
         config = dataclasses.replace(self.config, action_mode="none")
         derivative = action_gradient(self.params, config, self.normalization, *self.inputs)
+        np.testing.assert_array_equal(derivative, np.zeros_like(derivative))
+
+    def test_state_ablation_omits_projection_and_keeps_action_gradients(self):
+        config = dataclasses.replace(self.config, state_mode="none")
+        params = init_params(config, jax.random.PRNGKey(4))
+        self.assertNotIn("state", params)
+        for name in params:
+            for actual, expected in zip(jax.tree_util.tree_leaves(params[name]),
+                                        jax.tree_util.tree_leaves(self.params[name])):
+                np.testing.assert_array_equal(actual, expected)
+        context, mask, state, actions = self.inputs
+        missing_state = jnp.full_like(state, jnp.nan)
+        original = score(params, config, self.normalization, *self.inputs)
+        changed = score(params, config, self.normalization, context, mask, missing_state, actions)
+        np.testing.assert_array_equal(original, changed)
+        gradient = action_gradient(params, config, self.normalization, context, mask, missing_state, actions)
+        self.assertTrue(np.isfinite(gradient).all())
+        self.assertGreater(float(jnp.max(jnp.abs(gradient))), 1e-6)
+        both_off = dataclasses.replace(config, action_mode="none")
+        derivative = action_gradient(params, both_off, self.normalization, *self.inputs)
         np.testing.assert_array_equal(derivative, np.zeros_like(derivative))
 
     def test_invalid_camera_tokens_cannot_change_scores(self):
@@ -129,11 +152,23 @@ class TrainingIntegrationTest(unittest.TestCase):
         params, optimizer, metadata = load_checkpoint(self.args.output_dir / "last.npz")
         self.assertEqual(int(optimizer["step"]), 2)
         self.assertEqual(metadata["epoch"], 1)
+        run = json.loads((self.args.output_dir / "run.json").read_text(encoding="utf-8"))
+        index = PairIndex(self.preferences, "train")
+        self.assertEqual(run["phase_sampling"], index.phase_sampling)
+        self.assertTrue(any("only one initial state" in w for w in run["validation_warnings"]))
+        history = read_jsonl(self.args.output_dir / "history.jsonl")
+        self.assertEqual(sum(history[0]["sampled_phase_counts"].values()), 8)
         initial = init_params(ScorerConfig(**metadata["model_config"]), jax.random.PRNGKey(self.args.seed))
         self.assertTrue(any(not np.array_equal(a, b) for a, b in zip(
             jax.tree_util.tree_leaves(initial), jax.tree_util.tree_leaves(params))))
         with self.assertRaises(FileExistsError):
             self.run_training(self.args)
+        # Simulate an older checkpoint predating the state ablation switch.
+        del metadata["model_config"]["state_mode"]
+        save_checkpoint(self.args.output_dir / "last.npz", params, optimizer, metadata)
+        self.assertEqual(PickScorer(self.args.output_dir / "last.npz").config.state_mode, "full")
+        with self.assertRaisesRegex(ValueError, "Resume data"):
+            self.run_training(dataclasses.replace(self.args, epochs=2, resume=True, state_mode="none"))
         self.run_training(dataclasses.replace(self.args, epochs=2, resume=True))
         resumed, opt, _ = load_checkpoint(self.args.output_dir / "last.npz")
         self.assertEqual(int(opt["step"]), 4)
@@ -144,9 +179,13 @@ class TrainingIntegrationTest(unittest.TestCase):
         for a, b in zip(jax.tree_util.tree_leaves(resumed), jax.tree_util.tree_leaves(uninterrupted)):
             np.testing.assert_allclose(a, b, atol=1e-7, rtol=1e-6)
         result, records = evaluate(self.preferences, self.features, self.args.output_dir / "best.npz", batch_size=4)
+        self.assertEqual(result["state_mode"], "full")
         self.assertEqual(result["metrics"]["count"], len(records))
         self.assertEqual(result["metrics"]["split"], "validation")
         self.assertIn("macro_type_target_accuracy", result["metrics"])
+        self.assertEqual(result["checkpoint_sha256"], file_sha256(self.args.output_dir / "best.npz"))
+        self.assertEqual(result["preferences_fingerprint"], preference_fingerprint(self.preferences))
+        self.assertEqual(result["pair_set_sha256"], pair_fingerprint(records))
         scorer = PickScorer(self.args.output_dir / "best.npz")
         cache = FeatureCache(self.features, self.preferences)
         batch = cache.fetch(cache.match_ids[:2])
@@ -155,6 +194,52 @@ class TrainingIntegrationTest(unittest.TestCase):
         self.assertTrue(np.isfinite(gradient).all())
         with self.assertRaisesRegex(ValueError, "lacks"):
             evaluate(self.preferences, self.features, self.args.output_dir / "best.npz", split="test")
+
+    def test_validation_warnings_include_missing_targets_types_and_early_windows(self):
+        training = PairIndex(self.preferences, "train")
+        validation = PairIndex(self.preferences, "validation")
+        validation.pair_rows = [row for row in validation.pair_rows
+                                if row["pair_type"] == "instruction_swap" and row["positive_target_object"] == "milk_1"]
+        training.phase_sampling["expected"]["target_selection"] = 0.3
+        validation.phase_sampling["expected"].pop("target_selection", None)
+        messages = " ".join(_validation_warnings(training, validation))
+        for condition in ("one positive target", "cross_trajectory", "ketchup_1", "no target_selection"):
+            self.assertIn(condition, messages)
+
+    def test_action_ablation_cannot_silently_use_full_action_predictor(self):
+        cache = FeatureCache(self.features, self.preferences)
+        norm = cache.fit_normalization(PairIndex(self.preferences, "train"))
+        validation = PairIndex(self.preferences, "validation")
+        config = ScorerConfig(8, 4, width=8, heads=2, layers=1)
+        with self.assertRaisesRegex(ValueError, "custom predict"):
+            evaluate_pairs(None, config, norm, validation, cache, ablate_actions=True, predict=make_predict(config, norm))
+
+    def test_state_free_training_and_inference(self):
+        args = dataclasses.replace(self.args, state_mode="none")
+        self.run_training(args)
+        result, _ = evaluate(self.preferences, self.features, args.output_dir / "best.npz", batch_size=4)
+        self.assertEqual(result["state_mode"], "none")
+        scorer = PickScorer(args.output_dir / "best.npz")
+        self.assertEqual(scorer.config.state_mode, "none")
+        self.assertNotIn("state", scorer.params)
+        cache = FeatureCache(self.features, self.preferences)
+        batch = cache.fetch(cache.match_ids[:2])
+        expected = scorer(**batch)
+        gradient = scorer.action_gradient(**batch)
+        batch["state"] += 100
+        np.testing.assert_array_equal(scorer(**batch), expected)
+        np.testing.assert_array_equal(scorer.action_gradient(**batch), gradient)
+        self.assertGreater(float(jnp.max(jnp.abs(gradient))), 1e-6)
+
+    def test_state_free_training_requires_state_free_prefix(self):
+        for flags in ({}, {"discrete_state_input": True},
+                      {"discrete_state_input": False, "model_config": {"discrete_state_input": True}}):
+            with self.subTest(flags=flags):
+                with h5py.File(self.features, "r+") as handle:
+                    handle.attrs["encoder_json"] = json.dumps(dict(flags, encoder="Pi05Encoder"))
+                with self.assertRaisesRegex(ValueError, "discrete_state_input"):
+                    self.run_training(dataclasses.replace(self.args, state_mode="none"))
+                self.assertFalse(self.args.output_dir.exists())
 
     def test_resume_rejects_modified_feature_values_with_identical_metadata(self):
         self.run_training(self.args)

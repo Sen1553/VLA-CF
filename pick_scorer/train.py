@@ -1,6 +1,7 @@
 """Train only the action scorer on frozen pi0.5 features; no policy fine-tuning."""
 
 import argparse
+from collections import Counter, defaultdict
 import dataclasses
 import json
 import math
@@ -17,6 +18,7 @@ from .common import read_json, write_json
 from .data import PairIndex
 from .engine import evaluate_pairs, init_optimizer, make_predict, make_train_step
 from .model import ScorerConfig, init_params
+from .reporting import format_training_epoch
 
 
 @dataclasses.dataclass
@@ -38,6 +40,35 @@ class Args:
     patience: int = 8
     action_mode: str = "full"
     resume: bool = False
+    state_mode: str = "full"
+
+
+def _validation_warnings(train_index, validation_index):
+    """Selection uses nonempty metric cells only, so report missing coverage."""
+    def cells(index):
+        return {(row["pair_type"], row["scene_id"], row["positive_target_object"])
+                for row in index.pair_rows}
+
+    warnings = []
+    missing = cells(train_index) - cells(validation_index)
+    if missing:
+        examples = sorted({f"{kind}/{target}" for kind, _, target in missing})
+        warnings.append("Validation lacks {} training type/scene/target groups ({}). "
+                        "Balanced metrics omit absent groups.".format(len(missing), ", ".join(examples[:4])))
+    targets, groups = defaultdict(set), defaultdict(set)
+    for row in validation_index.pair_rows:
+        scene, target = row["scene_id"], row["positive_target_object"]
+        targets[scene].add(target)
+        groups[scene, target].add(row["positive_split_group_id"])
+    if any(len(values) < 2 for values in targets.values()):
+        warnings.append("Validation has a scene with only one positive target. "
+                        "A fixed prompt preference may score perfectly there.")
+    if any(len(values) == 1 for values in groups.values()):
+        warnings.append("At least one validation target is supported by only one initial state.")
+    if ("target_selection" in train_index.phase_sampling["expected"]
+            and "target_selection" not in validation_index.phase_sampling["expected"]):
+        warnings.append("Validation has no target_selection pairs. Metrics cannot assess early target choice.")
+    return warnings
 
 
 def train(args):
@@ -59,21 +90,36 @@ def train(args):
     validation_index = PairIndex(args.preferences_dir, "validation")
     if not train_index.pair_rows or not validation_index.pair_rows:
         raise ValueError("Both train and validation need preference pairs; test is never substituted")
+    validation_warnings = _validation_warnings(train_index, validation_index)
     cache = FeatureCache(args.features, args.preferences_dir)
     cache.require_index(train_index)
     cache.require_index(validation_index)
     config = ScorerConfig(cache.context_dim, cache.context_length, cache.horizon,
-                          args.width, args.heads, args.layers, args.action_mode)
+                          args.width, args.heads, args.layers,
+                          action_mode=args.action_mode, state_mode=args.state_mode)
     config.validate()
+    if config.state_mode == "none":
+        # Removing the head projection cannot remove state tokens in the frozen prefix.
+        encoder = cache.encoder_metadata
+        if (encoder.get("discrete_state_input") is not False
+                or encoder.get("model_config", {}).get("discrete_state_input", False) is not False):
+            raise ValueError("--state-mode none requires features exported with discrete_state_input=False")
     steps = args.steps_per_epoch or math.ceil(len(train_index.pair_rows) / args.batch_size)
     settings = {key: getattr(args, key) for key in (
         "batch_size", "learning_rate", "weight_decay", "grad_clip", "score_penalty", "seed")}
     settings["steps_per_epoch"] = steps
+    if train_index.phase_prior:
+        # The preference fingerprint covers the phase prior. Bind the cap
+        # separately so that future changes to sampler defaults cannot resume
+        # a run with different draw probabilities.
+        settings["max_window_multiplier"] = train_index.phase_sampling["max_window_multiplier"]
     identity = {"preferences_fingerprint": cache.fingerprint, "encoder": cache.encoder_metadata,
                 "model_config": dataclasses.asdict(config), "training_config": settings,
                 "training_cache_sha256": cache.sha256}
     if args.resume:
         params, optimizer, saved = load_checkpoint(output / "last.npz")
+        # Older checkpoints always include the state projection.
+        saved["model_config"].setdefault("state_mode", "full")
         if any(saved.get(key) != value for key, value in identity.items()):
             raise ValueError("Resume data, encoder, architecture or optimizer configuration differs")
         params, optimizer = jax.tree_util.tree_map(jnp.asarray, (params, optimizer))
@@ -94,11 +140,13 @@ def train(args):
         write_json(output / "run.json", dict(identity, epochs_requested=args.epochs,
                    patience=args.patience, jax_version=jax.__version__,
                    devices=[str(device) for device in jax.devices()],
+                   phase_sampling=train_index.phase_sampling, validation_warnings=validation_warnings,
                    selection="validation macro_type_target_accuracy; macro_type_target_loss breaks ties",
                    train_pairs=len(train_index.pair_rows), validation_pairs=len(validation_index.pair_rows)))
     if args.resume:
         run = read_json(output / "run.json")
-        run.update(epochs_requested=args.epochs, patience=args.patience,
+        run.update(model_config=identity["model_config"], epochs_requested=args.epochs, patience=args.patience,
+                   phase_sampling=train_index.phase_sampling, validation_warnings=validation_warnings,
                    resume_count=run.get("resume_count", 0) + 1)
         write_json(output / "run.json", run)
     step = make_train_step(config, normalization, args.learning_rate, args.weight_decay,
@@ -106,8 +154,19 @@ def train(args):
     predict = make_predict(config, normalization)
     print("Train pairs: {}; validation: {}; balanced sampled steps/epoch: {}".format(
         len(train_index.pair_rows), len(validation_index.pair_rows), steps), flush=True)
+    phase_mass = train_index.phase_sampling["expected"]
+    phases = train_index.phase_prior or sorted(phase_mass)
+    print("Expected train draws by phase: " + ", ".join(
+        "{}={:.1%}".format(phase, phase_mass.get(phase, 0.0)) for phase in phases), flush=True)
+    for warning in validation_warnings:
+        print("WARNING: " + warning, flush=True)
     print("Devices: {}; head parameters: {}".format(jax.devices(),
         sum(x.size for x in jax.tree_util.tree_leaves(params))), flush=True)
+    print("Action mode: {}; state mode: {}".format(config.action_mode, config.state_mode), flush=True)
+    print("Run directory: {}".format(output.resolve()), flush=True)
+    print("train_objective includes confidence weights + score regularization; val_bal_loss is unweighted pair loss, "
+          "averaged equally over type x target groups. These loss scales differ.", flush=True)
+    print("Selection: val_bal_acc first, val_bal_loss breaks ties; these are offline ranking metrics.", flush=True)
     try:
         for epoch in range(start_epoch + 1, args.epochs + 1):
             started = time.monotonic()
@@ -136,17 +195,21 @@ def train(args):
                 save_checkpoint(output / "best.npz", params, optimizer, metadata)
             save_checkpoint(output / "last.npz", params, optimizer, metadata)
             record = {"epoch": epoch, "train_loss": float(np.mean(losses)),
+                      "sampled_phase_counts": dict(Counter(train_index.pair_rows[i]["phase"] for i in sampled.flat)),
                       "validation": metrics, "best": improved, "seconds": time.monotonic() - started}
             with (output / "history.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(record, allow_nan=False) + "\n")
             write_json(output / "validation_metrics.json", metrics)
-            print("Epoch {:03d}: loss={:.4f}, val macro={:.3f}, val macro loss={:.4f}{}".format(
-                epoch, record["train_loss"], metric, validation_loss, " [best]" if improved else ""), flush=True)
+            print(format_training_epoch(epoch, record["train_loss"], metrics, improved, bad_epochs, args.patience), flush=True)
             if bad_epochs >= args.patience:
                 break
         status = {"status": "complete", "completed_epoch": epoch, "best_validation_macro_accuracy": best_metric,
                   "stopped_early": epoch < args.epochs, "test_evaluated": False}
         write_json(output / "status.json", status)
+        best_epoch = load_checkpoint(output / "best.npz")[2]["epoch"]
+        print("{} after epoch {}. Best checkpoint: {} (epoch {}). Test was not evaluated.".format(
+            "Early stopping" if bad_epochs >= args.patience else "Training finished", epoch,
+            output / "best.npz", best_epoch), flush=True)
         return status
     except BaseException as exc:
         write_json(output / "status.json", {"status": "interrupted_or_error", "error": type(exc).__name__,
@@ -163,6 +226,8 @@ def main():
     for name in ("learning_rate", "weight_decay", "grad_clip", "score_penalty"):
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(Args, name))
     parser.add_argument("--action-mode", choices=("full", "none"), default="full")
+    parser.add_argument("--state-mode", choices=("full", "none"), default="full",
+                        help="Use 'none' to omit the proprioceptive state projection during training and inference.")
     parser.add_argument("--resume", action="store_true")
     train(Args(**vars(parser.parse_args())))
 

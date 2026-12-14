@@ -200,6 +200,42 @@ class CollectEntrypointTest(unittest.TestCase):
             host="fake-server", port=8123, seed=31,
             expected_modality="vision_language", expected_policy_mode="normal")
 
+    def test_paired_guidance_noise_matches_across_prompts_and_distinguishes_repeats(self):
+        prompts = {"milk_1": "pick up the milk", "ketchup_1": "pick up the ketchup"}
+        meta = dict(guidance_rng="per_query_v1", scene_id="libero_object/source_1", guidance_prompts=prompts)
+        keys = []
+        with patch.object(EntryClient, "get_server_metadata", return_value=meta):
+            with self.assertRaisesRegex(ValueError, "replan_steps"):
+                self.harness.run(self.args)
+            for obj, prompt in prompts.items():
+                path = self.path.with_name(obj + ".hdf5")
+                self.harness.run(dataclasses.replace(self.args, output_path=path, replan_steps=5,
+                                                     prompt_override=prompt, requested_object_id=obj))
+                queries = self.harness.clients[-1].queries
+                keys.append([row["guidance_query_key"] for row in queries])
+                with h5py.File(path, "r") as handle:
+                    self.assertTrue(handle.attrs["policy_rng_recorded"])
+                    for i, k in enumerate(keys[-1]):
+                        group = handle["data/demo_{}".format(i)]
+                        self.assertEqual(group["policy_queries/query_000000"].attrs["guidance_query_key"], k)
+                        self.assertNotEqual(collector._guidance_query_key(group, 5), k)
+        self.assertEqual(len(set(keys[0])), 4)
+        self.assertEqual(keys[0], keys[1])
+
+    def test_direct_guidance_needs_only_the_given_prompt_and_observation(self):
+        meta = dict(guidance_rng="per_query_v1", guidance="direct_xyz", scene_id=None)
+        args = dataclasses.replace(self.args, replan_steps=5, prompt_override="please lift the milk",
+                                   requested_object_id="milk_1")
+        with patch.object(EntryClient, "get_server_metadata", return_value=meta):
+            self.harness.run(args)
+            for request in self.harness.clients[-1].queries:
+                self.assertEqual(request["prompt"], "please lift the milk")
+                self.assertEqual(set(request), {"observation/image", "observation/wrist_image",
+                                                "observation/state", "prompt", "guidance_query_key"})
+            meta["scene_id"] = "other"
+            with self.assertRaisesRegex(ValueError, "scene"):
+                self.harness.run(args)
+
     def test_two_initial_states_two_repeats_metadata_and_exclusive_output(self):
         with patch.object(collector, "_save_episode_video") as export_video:
             self.harness.run(self.args)

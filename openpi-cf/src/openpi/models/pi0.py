@@ -228,6 +228,7 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
+        guidance_factory=None,
     ) -> _model.Actions:
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
@@ -243,7 +244,9 @@ class Pi0(_model.BaseModel):
         )
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
-        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+        prefix_out, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+        # Optional inference-only callback. Prepare fixed context once per query.
+        guidance = None if guidance_factory is None else guidance_factory(prefix_out[0], prefix_mask)
 
         def step(carry):
             x_t, time = carry
@@ -276,6 +279,9 @@ class Pi0(_model.BaseModel):
             )
             assert prefix_out is None
             v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            if guidance is not None:
+                # dt is negative. Subtract a score-ascent direction in flow coordinates.
+                v_t = v_t - guidance(x_t, v_t, time)
 
             return x_t + dt * v_t, time + dt
 

@@ -110,13 +110,48 @@ class PickWindowLabelsTest(unittest.TestCase):
         self.assertEqual(rows[-1]["label_status"], "auto_labeled")
         self.assertEqual(rows[-1]["attempt_start"], 6)
 
-    def test_foreign_grasp_contact_separates_the_last_attempt(self):
+    def test_other_contact_with_open_command_and_no_lift_only_separates_attempts(self):
         self.group["label_evidence/grasp_contact"][6, 1] = True
         rows = self.annotate()
         for row in rows[:2]:
             self.assert_abstained(row, "outside_last_supported_attempt")
         self.assertEqual(rows[-1]["label_status"], "auto_labeled")
         self.assertEqual(rows[-1]["attempt_start"], 7)
+
+    def test_earlier_grip_of_another_object_rejects_even_the_last_attempt(self):
+        self.group["actions"][2, 6] = 1.0
+        self.group["label_evidence/grasp_contact"][3, 1] = True
+        # Only the final query is a candidate. The conflict is outside the lookback.
+        rows, audit = labels.annotate_episode_with_audit(
+            self.group, [self.window(10)], CATALOG, labels.LabelConfig(max_lookback_steps=4))
+        self.assert_abstained(rows[0], "multiple_grasp_targets")
+        self.assertEqual(audit["other_grasps"], [
+            {"object_id": OTHER, "observation_index": 3, "signal": "grasp_contact"}])
+
+    def test_other_grasp_with_lift_still_counts_on_release_frame(self):
+        self.group["label_evidence/grasp_contact"][4, 1] = True
+        self.group["label_evidence/lift_height"][4, 1] = 0.04
+        for row in self.annotate():
+            self.assert_abstained(row, "multiple_grasp_targets")
+
+    def test_other_co_motion_in_query_tail_rejects_all_windows_without_contact(self):
+        valid = np.zeros((self.n + 2, 2), dtype=bool)
+        valid[self.n + 1, 1] = True  # Uncommitted suffix is ignored.
+        dataset = self.group.create_dataset("label_evidence/co_motion_valid", data=valid)
+        self.assertTrue(all(row["label_status"] == "auto_labeled" for row in self.annotate()))
+        dataset[self.n, 1] = True
+        rows, audit = labels.annotate_episode_with_audit(self.group, self.candidates, CATALOG)
+        for row in rows:
+            self.assert_abstained(row, "multiple_grasp_targets")
+        self.assertEqual(audit["other_grasps"], [
+            {"object_id": OTHER, "observation_index": self.n, "signal": "co_motion_valid"}])
+
+    def test_repeated_grasp_of_same_object_keeps_last_attempt(self):
+        self.group["actions"][:4, 6] = 1.0
+        self.group["label_evidence/grasp_contact"][3:5, 0] = True
+        rows = self.annotate()
+        self.assert_abstained(rows[0], "outside_last_supported_attempt")
+        self.assertTrue(all(row["window_target_object"] == TARGET for row in rows[1:]))
 
     def test_reopen_prevents_assigning_an_earlier_attempt_to_final_object(self):
         self.group["actions"][:4, 6] = 1.0

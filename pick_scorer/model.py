@@ -20,13 +20,17 @@ class ScorerConfig:
     heads: int = 4
     layers: int = 2
     action_mode: str = "full"
+    state_mode: str = "full"
 
     def validate(self):
         if any(type(value) is not int or value < 1 for value in (
                 self.context_dim, self.context_length, self.horizon, self.width, self.heads, self.layers)):
             raise ValueError("Scorer dimensions must be positive integers")
-        if self.width % self.heads or self.action_mode not in ("full", "none"):
-            raise ValueError("width must be divisible by heads; action_mode is full or none")
+        if self.width % self.heads:
+            raise ValueError("width must be divisible by heads")
+        for name in ("action_mode", "state_mode"):
+            if getattr(self, name) not in ("full", "none"):
+                raise ValueError(name + " must be full or none")
 
 
 def init_params(config, key):
@@ -37,10 +41,14 @@ def init_params(config, key):
         return {"w": jax.random.normal(next(keys), (n, m)) / math.sqrt(n), "b": jnp.zeros((m,))}
 
     width = config.width
-    params = {"context": dense(config.context_dim, width), "state": dense(8, width),
-              "action": dense(7, width), "output_hidden": dense(width, width), "output": dense(width, 1),
-              "context_position": jax.random.normal(next(keys), (config.context_length, width)) * 0.01,
-              "action_position": _position(config.horizon, width), "blocks": []}
+    params = {"context": dense(config.context_dim, width)}
+    if config.state_mode == "full":
+        params["state"] = dense(8, width)
+    else:
+        next(keys)  # Keep all shared weights identical across ablations for the same seed.
+    params.update(action=dense(7, width), output_hidden=dense(width, width), output=dense(width, 1),
+                  context_position=jax.random.normal(next(keys), (config.context_length, width)) * 0.01,
+                  action_position=_position(config.horizon, width), blocks=[])
     for _ in range(config.layers):
         params["blocks"].append({"self_qkv": dense(width, 3 * width), "self_out": dense(width, width),
                                  "cross_q": dense(width, width), "cross_k": dense(width, width),
@@ -82,13 +90,15 @@ def score(params, config, normalization, context, context_mask, state, actions, 
     reward model. Do not insert its gradient into flow space without the
     appropriate denoising estimate and action-coordinate chain rule.
     """
-    state = (state - jnp.asarray(normalization["state_mean"])) / jnp.asarray(normalization["state_std"])
     action = (actions - jnp.asarray(normalization["action_mean"])) / jnp.asarray(normalization["action_std"])
     if config.action_mode == "none" or ablate_actions:
         action = jnp.zeros_like(action)
     ctx = _norm(_dense(params["context"], context)) + params["context_position"]
     ctx = jnp.where(context_mask[..., None], ctx, 0)
-    x = _dense(params["action"], action) + params["action_position"] + _dense(params["state"], state)[:, None, :]
+    x = _dense(params["action"], action) + params["action_position"]
+    if config.state_mode == "full":
+        state = (state - jnp.asarray(normalization["state_mean"])) / jnp.asarray(normalization["state_std"])
+        x = x + _dense(params["state"], state)[:, None, :]
     for block in params["blocks"]:
         q, k, v = jnp.split(_dense(block["self_qkv"], _norm(x)), 3, axis=-1)
         x = x + _dense(block["self_out"], _attention(q, k, v, config.heads))

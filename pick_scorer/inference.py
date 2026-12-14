@@ -30,5 +30,6 @@ class PickScorer:
         return self._score(context, context_mask, state, actions)
 
     def action_gradient(self, context, context_mask, state, actions):
+        """Differentiate each prompt's own score with respect to its raw actions."""
         self._check_shapes(context, context_mask, state, actions)
         return self._gradient(context, context_mask, state, actions)

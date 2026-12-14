@@ -4,13 +4,35 @@ No source HDF5 is opened here. PreferenceDataset validates the JSON index;
 training code can resolve the returned window references when it needs arrays.
 """
 
+from collections import Counter
 import copy
 import json
+import math
 from pathlib import Path
 
 import numpy as np
 
 from eval.pick_preference_dataset import PreferenceDataset
+
+
+MAX_WINDOW_MULTIPLIER = 3.0
+
+
+def _capped_shares(requested, limits, mass):
+    """Allocate mass proportionally, redistributing any excess among unsaturated groups."""
+    remaining = requested.copy()
+    assigned = {}
+    while remaining:
+        scale = mass / math.fsum(remaining.values())
+        saturated = [key for key, weight in remaining.items() if weight * scale > limits[key]]
+        if not saturated:
+            assigned.update((key, scale * weight) for key, weight in remaining.items())
+            break
+        for key in saturated:
+            assigned[key] = limits[key]
+            mass -= limits[key]
+            del remaining[key]
+    return assigned
 
 
 def _rows_by_id(path, identifier):
@@ -33,8 +55,10 @@ class PairIndex:
     their original fields and add positive_target_object, phase,
     positive_split_group_id, positive_source_id and positive_trajectory_id.
 
-    Sampling divides mass equally at each level: pair type, (scene, positive
-    target), phase, positive trajectory, positive window, then individual pair.
+    Sampling divides mass by pair type, (scene, positive target), phase,
+    positive trajectory, positive window, then individual pair. Legacy indices
+    divide equally at each level. New indices set phase priorities, subject to
+    an exposure cap per positive window within each type/scene/target.
     A trajectory identity includes source_id to avoid conflating demo names in
     different HDF5 files. An empty split has an empty weight vector and cannot be
     sampled; any nonempty split's weights sum to one.
@@ -72,10 +96,27 @@ class PairIndex:
             phase = window.get("phase")
             if not isinstance(phase, str) or not phase.strip():
                 raise ValueError("{}: positive window needs a nonempty phase".format(pair["pair_id"]))
+            if phase == "common_prefix":
+                raise ValueError("common_prefix windows cannot supply preference pairs")
             pair.update(positive_target_object=positive["scoring_object_id"], phase=phase,
                         positive_split_group_id=window["split_group_id"],
                         positive_source_id=window["source_id"], positive_trajectory_id=window["trajectory_id"])
+        self.phase_prior = self.manifest.get("phase_sampling_weights")
+        if self.phase_prior is not None:
+            if (not isinstance(self.phase_prior, dict) or not self.phase_prior
+                    or any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+                           for value in self.phase_prior.values())
+                    or any(row["phase"] not in self.phase_prior for row in self.pair_rows)):
+                raise ValueError("phase_sampling_weights must give a positive finite weight for each paired phase")
         self.sampling_weights = self._sampling_weights()
+        phase_mass = Counter()
+        for row, weight in zip(self.pair_rows, self.sampling_weights):
+            phase_mass[row["phase"]] += float(weight)
+        self.phase_sampling = {
+            "requested": self.phase_prior,
+            "expected": dict(phase_mass),
+            "max_window_multiplier": MAX_WINDOW_MULTIPLIER if self.phase_prior else None,
+        }
 
     def _sampling_weights(self):
         weights = np.zeros(len(self.pair_rows), dtype=np.float64)
@@ -98,7 +139,27 @@ class PairIndex:
             for child in node.values():
                 distribute(child, child_mass)
 
-        distribute(tree, 1.0)
+        if self.phase_prior is None:
+            distribute(tree, 1.0)
+        else:
+            for targets in tree.values():
+                target_mass = 1.0 / len(tree) / len(targets)
+                for phases in targets.values():
+                    # Count distinct positive windows, so adding negatives cannot
+                    # induce more exposure. Unavailable phases receive no mass.
+                    sizes = {p: sum(map(len, trajectories.values())) for p, trajectories in phases.items()}
+                    cap = MAX_WINDOW_MULTIPLIER * target_mass / sum(sizes.values())
+                    phase_mass = _capped_shares(
+                        {p: self.phase_prior[p] for p in phases},
+                        {p: cap * size for p, size in sizes.items()}, target_mass)
+                    for phase, trajectories in phases.items():
+                        # Preserve equal trajectory exposure unless a short
+                        # trajectory would exceed the per-window cap.
+                        trajectory_mass = _capped_shares(
+                            dict.fromkeys(trajectories, 1.0),
+                            {t: cap * len(windows) for t, windows in trajectories.items()}, phase_mass[phase])
+                        for trajectory, windows in trajectories.items():
+                            distribute(windows, trajectory_mass[trajectory])
         weights /= weights.sum()
         return weights
 

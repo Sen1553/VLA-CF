@@ -15,7 +15,7 @@ else:
     from collect_pick_data import _rotation_from_xyzw
 
 
-LABEL_VERSION = "pick_event_and_motion_v1"
+LABEL_VERSION = "pick_event_and_motion_v3"
 
 
 @dataclasses.dataclass
@@ -55,8 +55,37 @@ def _array(group, name, count, tail):
     return result
 
 
+def _other_grasps(group, names, target, contact, closed, lift, lift_threshold):
+    """Return the first conflicting grasp evidence per object over the entire recording.
+
+    An earlier attempt may drop the object before the stable-pick detector fires.
+    Use the simulator's grasp check, not mere proximity or an empty close. Include
+    the query tail and observations outside all retained five-step windows.
+    """
+    evidence = contact & (closed[:, None] | (lift >= lift_threshold))
+    if "label_evidence/co_motion_valid" in group:
+        following = _array(group, "label_evidence/co_motion_valid", len(contact), (len(names),)).astype(bool)
+    else:
+        following = np.zeros_like(contact)  # Legacy recordings have only contact evidence.
+    conflicts = []
+    for j, name in enumerate(names):
+        if name == target:
+            continue
+        indices = np.flatnonzero(evidence[:, j] | following[:, j])
+        if indices.size:
+            t = int(indices[0])
+            conflicts.append({"object_id": name, "observation_index": t,
+                              "signal": "grasp_contact" if evidence[t, j] else "co_motion_valid"})
+    return conflicts
+
+
 def annotate_episode(group, candidates, catalog, config=None):
-    """Label candidate queries in the last supported attempt, or explain abstention.
+    """Return annotated windows, including abstentions for excluded trajectories."""
+    return annotate_episode_with_audit(group, candidates, catalog, config)[0]
+
+
+def annotate_episode_with_audit(group, candidates, catalog, config=None, *, motion_by_id=None):
+    """Return annotated windows and an episode-level exclusion record.
 
     This deliberately leaves ambiguous/common-prefix windows unused. The final
     recorded object is only an anchor; it is never copied blindly to all queries.
@@ -70,10 +99,13 @@ def annotate_episode(group, candidates, catalog, config=None):
                  scoring_prompt=None, match_label=None, post_pick_steps_in_window=0)
             for row in candidates]
 
+    audit = {"exclusion_reason": None, "other_grasps": []}
+
     def reject_all(reason):
+        audit["exclusion_reason"] = reason
         for row in rows:
             row["abstain_reason"] = reason
-        return rows
+        return rows, audit
 
     n = int(group.attrs["num_samples"])
     first = int(group.attrs.get("first_pick_observation_index",
@@ -101,6 +133,11 @@ def annotate_episode(group, candidates, catalog, config=None):
     lift_threshold = float(collection_config.get("lift_height", 0.03))
     if not np.isfinite(lift_threshold) or lift_threshold <= 0:
         raise ValueError("Invalid collection lift_height")
+    # Observation t follows actions[t - 1]. The initial frame has no command.
+    closed = np.r_[False, actions[:, 6] > 0]
+    audit["other_grasps"] = _other_grasps(group, names, target, contact, closed, lift, lift_threshold)
+    if audit["other_grasps"]:
+        return reject_all("multiple_grasp_targets")
     if lift[first, obj] < lift_threshold or distances[first, obj] > config.max_target_distance:
         return reject_all("first_pick_geometry_not_supported")
 
@@ -109,7 +146,14 @@ def annotate_episode(group, candidates, catalog, config=None):
     nearest_other = np.min(distances[:, rivals], axis=1) if rivals else np.full(n + 1, np.inf)
     margin = nearest_other - distances[:, obj]
     foreign_contact = contact[:, others].any(axis=1) if others else np.zeros(n + 1, bool)
-    closed = np.r_[False, actions[:, 6] > 0]
+
+    if motion_by_id is not None:
+        # This pass ignores nearest-object status and the 18 cm approach radius.
+        # Keep the retry boundary even for the earlier choice of object.
+        reopens = np.flatnonzero(closed[:first] & ~closed[1:first + 1]) + 1
+        attempt = int(reopens[-1]) if reopens.size else 0
+        grip = _array(group, "state", n + 1, (8,))[:, 6:]
+        targets = {name: names.index(name) for name in catalog}
 
     # Stay in the most recent supported attempt. A reopen ends the preceding
     # attempt; the observation after that reopen may start the next one.
@@ -138,6 +182,27 @@ def annotate_episode(group, candidates, catalog, config=None):
         if t >= first:
             row["abstain_reason"] = "starts_after_first_pick"
             continue
+        if motion_by_id is not None:
+            after = min(first, end + row["window_length"])
+            current = positions[t, obj]
+            distance = np.linalg.norm(eef[t:after + 1] - current, axis=1)
+            h = end - t
+            # No pre-contact relabeling of retries, contact, moving objects or
+            # trajectories without a subsequent observation to verify the turn.
+            early = (t >= attempt and end < first and distances[t, obj] > config.pregrasp_distance
+                     and not closed[t:end + 1].any() and not contact[t:end + 1].any()
+                     and not foreign_contact[t:after + 1].any()
+                     and np.linalg.norm(positions[t:end + 1] - positions[t], axis=-1).max()
+                     <= config.max_foreign_displacement
+                     and np.diff(distance).max() <= config.max_retreat_step)
+            motion_by_id[row["window_id"]] = {
+                "start": eef[t], "quat": quats[t], "grip": grip[t], "closed": bool(closed[t]),
+                "objects": {name: positions[t, j] for name, j in targets.items()},
+                "early": early, "attempt": attempt, "delta": eef[end] - eef[t], "future": eef[after] - eef[t],
+                "command": actions[t:end, :2].mean(axis=0),
+                "progress": float(distance[0] - distance[h]) if early else None,
+                "continuation": float(distance[h] - distance[-1]) if early else None,
+            }
         if t < start:
             row["abstain_reason"] = "outside_last_supported_attempt"
             continue
@@ -182,4 +247,4 @@ def annotate_episode(group, candidates, catalog, config=None):
         phase = "grasp" if grasp else "pregrasp" if distances[t, obj] <= config.pregrasp_distance else "approach"
         row.update(label_status="auto_labeled", abstain_reason="", window_target_object=target,
                    phase=phase, label_weight=0.5 if grasp else 1.0, label_confidence="rule_supported")
-    return rows
+    return rows, audit
