@@ -111,7 +111,7 @@ class SelectionTest(unittest.TestCase):
                     group["state"][:, :3] = eef
                     group["actions"][:5, 0] = sign * 0.25
                     group["policy_queries/query_000000/actions"][:5, 0] = sign * 0.25
-            args = Args(path, output_dir=directory, max_cross_negatives=1)
+            args = Args(path, output_dir=directory, max_cross_negatives=1, label_mode="legacy")
             with contextlib.redirect_stdout(io.StringIO()):
                 report = build_pick_preferences(args)
             self.assertEqual(report["target_selection"]["recovered_windows"], 20)

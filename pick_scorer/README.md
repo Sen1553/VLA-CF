@@ -130,7 +130,9 @@ pair_type → (scene, 正侧目标类别) → phase → 正侧轨迹 → 正侧�
 
 当前两种 pair_type 的总采样权重各为 0.5，同一类型内 BBQ/salad 总权重各半。这是概率平衡，不保证每个 mini-batch 的个数完全相同。相同轨迹切出更多窗口或给正窗口增加更多负例，都不会自动放大其所属层级的总权重。
 
-新版索引的 `phase_sampling_weights` 对目标选择、接近、抓取前、抓取分别请求 45%、35%、15%、5% 的抽样概率。某阶段不存在或正窗口过少时，其余阶段分摊剩余概率。每个正窗口的概率上限是同类组内均匀抽取窗口时的 3 倍。实际期望值见 `run.json` 的 `phase_sampling.expected`，各轮计数见 `history.jsonl` 的 `sampled_phase_counts`。旧索引没有这个字段时仍使用原先的分层均衡采样。
+默认索引使用[接近趋势标注](../eval/build_pick_preferences.md)。强监督窗口权重 1，弱监督窗口权重 0.5，两种偏好对均用两侧较小的权重计算训练损失。弱监督仅在离线标注时参考后续两窗。特征导出仍然用起始观测和评价指令，训练读取当前窗口的 5 步动作。验证和早停指标不按置信度加权。切换索引后需重新导出特征并训练。
+
+两类窗口共享 `directed_motion` 阶段，使用分层均衡采样。建索引时加 `--args.directional.version v1` 可复现原来的单窗口规则。更早的 `--args.label_mode legacy` 可复现按目标选择、接近、抓取前、抓取分配 45%、35%、15%、5% 的方案。实际期望值见 `run.json` 的 `phase_sampling.expected`，各轮计数见 `history.jsonl` 的 `sampled_phase_counts`。
 
 损失为 Bradley–Terry 排序损失：
 

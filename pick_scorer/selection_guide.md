@@ -14,7 +14,11 @@ python eval/build_pick_preferences.py \
   --args.output_dir datasets/libero_cf_pick/object04_selection_preferences
 ```
 
-先查看 `report.json` 的 `selected_phases`、`target_selection.links_by_split` 和 `warnings`。确认两个目标都有训练正例。验证集若缺少早期窗口或仅有一种实际行为，离线验证不能回答能否切换目标。可在已分配的初态上补重复，保留原有划分，避免根据测试结果调参。详见[筛选和配对规则](../eval/build_pick_preferences.md)。
+默认使用 v2 接近趋势标注。先查看 `report.json` 的 `supervision`、`abstention_reasons`、`pairing.split_counts` 和 `warnings`。确认两个目标都有训练正例，抽查首次闭爪前的弱标签和重试窗口。验证集若只有一种实际行为，离线验证无法检验跨轨迹排序。可在已分配的初态上补重复，保留原有划分，避免根据测试结果调参。详见[筛选和配对规则](../eval/build_pick_preferences.md)。
+
+```bash
+python eval/visualize_pick_windows.py --preferences-dir datasets/libero_cf_pick/object04_selection_preferences
+```
 
 ## 2. 导出特征和训练
 
@@ -38,7 +42,7 @@ python -m pick_scorer.evaluate --preferences-dir "$PREF" --features "$FEAT" \
 python -m pick_scorer.compare --full "$RUN/normal.json" --ablated "$RUN/masked.json"
 ```
 
-这里的 `--state-mode none` 关闭 Scorer 的本体分支。策略仍按原接口接收状态。保留两种偏好对和原 Bradley–Terry 损失。目标选择、接近、抓取前、抓取四阶段的请求比例为 45/35/15/5，实际抽样比例受窗口覆盖和单窗口概率上限限制。检查 `run.json` 的 `phase_sampling.expected`、`validation_warnings`。如果要做纯视觉语言对照，可在新的训练目录用 `--state-mode none --action-mode none` 重新训练。
+这里的 `--state-mode none` 关闭 Scorer 的本体分支。策略仍按原接口接收状态。保留两种偏好对和原 Bradley–Terry 损失。默认只使用 `directed_motion` 窗口，无阶段采样配额。旧四阶段方案可用 `--args.label_mode legacy` 复现。检查 `run.json` 的 `validation_warnings`。如果要做纯视觉语言对照，可在新的训练目录用 `--state-mode none --action-mode none` 重新训练。
 
 ## 3. 检查动作梯度
 

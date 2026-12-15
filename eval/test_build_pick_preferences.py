@@ -25,9 +25,8 @@ COLLECTION_PROMPT = "pick up the salad dressing and place it in the basket"
 def write_source(path):
     """Ten initial-state groups, each with a milk and a ketchup pick.
 
-    Every episode has three complete queries. The first five observations are
-    an ambiguous, distant prefix; the last two queries approach and lift the
-    picked object. Only the third query crosses the first-pick event.
+    Every episode has three complete queries. Both targets are approached
+    from the gap between them. Only the third query crosses the pick event.
     """
     n, first = 15, 13
     with h5py.File(path, "w") as handle:
@@ -62,9 +61,10 @@ def write_source(path):
                 positions[first:, target_index, 0] += [0.0, 0.02, 0.04]
                 positions[first:, target_index, 2] = [0.05, 0.06, 0.07]
                 eef = np.tile([0.2, -0.25, 0.0], (n + 1, 1))
-                eef[5:first + 1, 0] = positions[0, target_index, 0] + np.linspace(0.11, 0.01, 9)
+                side = 1 if target_index == 0 else -1
+                eef[5:first + 1, 0] = positions[0, target_index, 0] + side * np.linspace(0.11, 0.01, 9)
                 eef[5:first + 1, 1] = 0.0
-                eef[first:] = positions[first:, target_index] + [0.01, 0.0, 0.0]
+                eef[first:] = positions[first:, target_index] + [side * 0.01, 0.0, 0.0]
                 quats = np.tile([0.0, 0.0, 0.0, 1.0], (n + 1, 1))
                 actions = np.zeros((n, 7), dtype=float)
                 actions[:, 6] = -1.0
@@ -108,7 +108,7 @@ class BuildPickPreferencesTest(unittest.TestCase):
         self.source = self.directory / "picks.hdf5"
         self.output = self.directory / "preferences"
         write_source(self.source)
-        self.args = builder.Args(hdf5_path=self.source, output_dir=self.output)
+        self.args = builder.Args(hdf5_path=self.source, output_dir=self.output, label_mode="legacy")
 
     def build(self, args=None):
         with contextlib.redirect_stdout(io.StringIO()):

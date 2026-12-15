@@ -95,6 +95,9 @@ def _validate_windows(windows):
         if context is not None and not isinstance(context, str):
             raise ValueError("context_key must be a string or None")
         group, scene, split = row["split_group_id"], row["scene_id"], row["split"]
+        # Source scene/group still define the split. OOD object replacements
+        # sharing that scene must not share prompts or negative pools.
+        row["pool_scene"] = _identifier(row.get("scene_variant_id", scene), "scene_variant_id")
         if group in groups and groups[group] != (scene, split):
             raise ValueError("split_group_id {!r} crosses scene or split".format(group))
         groups[group] = (scene, split)
@@ -149,6 +152,14 @@ def _similarity_rank(row, motions, usage):
     return rank
 
 
+def _query_rank(row, usage):
+    """Favor a repeat from the same reset, then the closest query time."""
+    def rank(other):
+        return (row["split_group_id"] != other["split_group_id"],
+                abs(row["window_start"] - other["window_start"]), usage[other["window_id"]])
+    return rank
+
+
 def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives=2, seed=7, *, motions=None):
     """Return match rows, bounded preference rows and a JSON-serializable report.
 
@@ -173,15 +184,15 @@ def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives
     train_trajectories = defaultdict(lambda: defaultdict(set))
     for row in rows:
         if row["split"] == "train":
-            train_trajectories[row["scene_id"]][row["window_target_object"]].add(
+            train_trajectories[row["pool_scene"]][row["window_target_object"]].add(
                 (row["source_id"], row["trajectory_id"]))
-    scenes = sorted(set(catalogs) | {row["scene_id"] for row in rows})
+    scenes = sorted(set(catalogs) | {row["pool_scene"] for row in rows})
     active = {
         scene: sorted(target for target in catalogs.get(scene, {})
                       if len(train_trajectories[scene][target]) >= min_train_trajectories)
         for scene in scenes
     }
-    supported = [row for row in rows if row["window_target_object"] in active[row["scene_id"]]]
+    supported = [row for row in rows if row["window_target_object"] in active[row["pool_scene"]]]
     by_id = {row["window_id"]: row for row in supported}
     opponents = {}
     for row in supported:
@@ -195,7 +206,7 @@ def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives
             other = by_id.get(link["window_id"])
             if (other is None or other["window_target_object"] != link["other_object"]
                     or other["window_target_object"] == row["window_target_object"]
-                    or any(row[k] != other[k] for k in ("split", "scene_id", "phase", "window_start"))
+                    or any(row[k] != other[k] for k in ("split", "scene_id", "pool_scene", "phase", "window_start"))
                     or (row["source_id"], row["trajectory_id"]) == (other["source_id"], other["trajectory_id"])
                     or not any(back["window_id"] == row["window_id"] for back in other.get("selection_links", []))):
                 raise ValueError("Invalid reciprocal target_selection link")
@@ -203,7 +214,7 @@ def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives
         opponents[row["window_id"]] = sorted(allowed)
 
     def prompts(row):
-        return opponents.get(row["window_id"], active[row["scene_id"]])
+        return opponents.get(row["window_id"], active[row["pool_scene"]])
 
     matches, pairs, match_ids = [], [], {}
     for row in supported:
@@ -213,7 +224,7 @@ def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives
             matches.append({
                 "match_id": match_id, "window_id": row["window_id"],
                 "split": row["split"], "scene_id": row["scene_id"],
-                "scoring_object_id": target, "scoring_prompt": catalogs[row["scene_id"]][target],
+                "scoring_object_id": target, "scoring_prompt": catalogs[row["pool_scene"]][target],
                 "match_label": int(target == row["window_target_object"]),
                 "label_weight": row["label_weight"],
             })
@@ -234,14 +245,14 @@ def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives
         for target in prompts(row):
             if target != own_target:
                 add_pair("instruction_swap", row, row, own_target, target)
-        context = (row["scene_id"], row["split"], row["phase"])
+        context = (row["pool_scene"], row["split"], row["phase"])
         pools[context][own_target][(row["source_id"], row["trajectory_id"])].append(row)
 
     usage = Counter()
     for row in supported:
         if max_cross_negatives == 0:
             break
-        context = (row["scene_id"], row["split"], row["phase"])
+        context = (row["pool_scene"], row["split"], row["phase"])
         trajectory = (row["source_id"], row["trajectory_id"])
         own_target = row["window_target_object"]
         if row["phase"] == "target_selection":
@@ -252,6 +263,8 @@ def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives
                          if target != own_target and any(key != trajectory for key in pool))
         _rng(seed, "targets", row["window_id"]).shuffle(targets)
         rank = _similarity_rank(row, motions, usage) if motions is not None else None
+        if row["phase"] == "directed_motion":
+            rank = _query_rank(row, usage)
         if rank is not None:
             targets.sort(key=lambda target: min(rank(w) for group in pools[context][target].values() for w in group))
         queues = {
@@ -274,7 +287,7 @@ def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives
     by_scene = {}
     warnings = []
     for scene in scenes:
-        scene_rows = [row for row in rows if row["scene_id"] == scene]
+        scene_rows = [row for row in rows if row["pool_scene"] == scene]
         observed = {row["window_target_object"] for row in scene_rows}
         report_targets = sorted(observed | set(catalogs.get(scene, {})))
         unsupported = Counter(row["window_target_object"] for row in scene_rows
@@ -335,6 +348,10 @@ def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives
             "supported_windows": sum(row["split"] == split for row in supported),
             "matches": sum(row["split"] == split for row in matches),
             "pairs": sum(row["split"] == split for row in pairs),
+            "instruction_swap_pairs": sum(row["split"] == split and row["pair_type"] == "instruction_swap"
+                                          for row in pairs),
+            "cross_trajectory_pairs": sum(row["split"] == split and row["pair_type"] == "cross_trajectory"
+                                          for row in pairs),
         } for split in SPLITS},
         "parameters": {"min_train_trajectories": min_train_trajectories,
                        "max_cross_negatives": max_cross_negatives, "seed": seed},

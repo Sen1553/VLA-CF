@@ -11,20 +11,24 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Optional, Tuple
+from typing import Literal, Optional, Tuple
 
 import h5py
 import numpy as np
 
 if __package__:
     from .pick_action_windows import build_window_index
+    from .pick_instruction_catalog import candidate_ids, catalog_for_episode, scene_variant_id
     from .pick_preference_pairs import assign_splits, build_pairs
-    from .pick_window_labels import LABEL_VERSION, LabelConfig, annotate_episode_with_audit
+    from .pick_window_labels import (APPROACH_WEIGHT, LABEL_VERSION, LOOKAHEAD_WINDOWS, DirectionalConfig,
+                                     LabelConfig, annotate_episode_with_audit, discard_shared_motion)
     from .pick_target_selection import SelectionConfig, select_target_windows
 else:
     from pick_action_windows import build_window_index
+    from pick_instruction_catalog import candidate_ids, catalog_for_episode, scene_variant_id
     from pick_preference_pairs import assign_splits, build_pairs
-    from pick_window_labels import LABEL_VERSION, LabelConfig, annotate_episode_with_audit
+    from pick_window_labels import (APPROACH_WEIGHT, LABEL_VERSION, LOOKAHEAD_WINDOWS, DirectionalConfig,
+                                    LabelConfig, annotate_episode_with_audit, discard_shared_motion)
     from pick_target_selection import SelectionConfig, select_target_windows
 
 
@@ -43,11 +47,18 @@ class Args:
     min_train_trajectories: int = 2
     max_cross_negatives: int = 2
 
-    # Evenly spaced windows per trajectory and phase; 0 keeps all labeled ones.
-    max_windows_per_trajectory_phase: int = 4
-    # Conservative geometry rules for weak window attribution.
+    # Default: retain all directed windows, or four per phase for legacy.
+    max_windows_per_trajectory_phase: Optional[int] = None
+
+    # Only the legacy mode uses these stage-specific settings.
     label: LabelConfig = dataclasses.field(default_factory=LabelConfig)
     selection: SelectionConfig = dataclasses.field(default_factory=SelectionConfig)
+
+    # Use cosine and progress by default. Legacy reproduces the phased rules.
+    label_mode: Literal["directional", "legacy"] = "directional"
+
+    # Settings shared across tasks for the directional mode.
+    directional: DirectionalConfig = dataclasses.field(default_factory=DirectionalConfig)
 
 
 def _text(value):
@@ -62,11 +73,10 @@ def _sha256(path):
     return digest.hexdigest()
 
 
-def _catalog(group):
+def _legacy_catalog(group):
     """Use explicit CF object metadata, never the stale BDDL obj_of_interest.
 
-    First implementation supports unique object types with a shared basket goal.
-    Spatial/relation descriptions need a separate instruction renderer.
+    Reproduce the original Object-only basket prompts for legacy comparisons.
     """
     spec = json.loads(_text(group.attrs["task_spec_json"]))
     catalog = {}
@@ -105,11 +115,20 @@ def _counts(rows, field):
 
 
 def build_pick_preferences(args: Args):
-    args.label.validate()
-    args.selection.validate()
+    if args.label_mode not in ("directional", "legacy"):
+        raise ValueError("Expected directional or legacy label_mode")
+    directional = args.label_mode == "directional"
+    label_config = args.directional if directional else args.label
+    label_config.validate()
+    if not directional:
+        args.selection.validate()
+    use_selection = not directional and args.selection.enabled
+    limit = args.max_windows_per_trajectory_phase
+    if limit is None:
+        limit = 0 if directional else 4
     if args.window_length < 1 or args.min_train_trajectories < 1 or args.max_cross_negatives < 0:
         raise ValueError("Invalid window length, class coverage threshold or negative count")
-    if args.max_windows_per_trajectory_phase < 0:
+    if limit < 0:
         raise ValueError("max_windows_per_trajectory_phase must be nonnegative")
     assign_splits([], args.train_fraction, args.validation_fraction, args.seed)
     paths = [Path(path).resolve() for path in (args.hdf5_path,) + tuple(args.additional_hdf5_paths)]
@@ -121,6 +140,7 @@ def build_pick_preferences(args: Args):
         raise FileExistsError("Output directory already exists; choose a new directory: {}".format(output))
 
     sources, episodes, candidates_by_source, catalogs, signatures = [], [], {}, {}, {}
+    competitors, overrides = {}, {}
     seen_digests = set()
     for path in paths:
         if not path.is_file():
@@ -157,10 +177,20 @@ def build_pick_preferences(args: Args):
             for name in sorted(handle["data"], key=lambda value: int(value.rsplit("_", 1)[1])):
                 group = handle["data"][name]
                 scene = _text(group.attrs["scene_id"])
-                catalog = _catalog(group)
-                if scene in catalogs and catalogs[scene] != catalog:
-                    raise ValueError("Conflicting candidate catalogs for scene {}".format(scene))
-                catalogs[scene] = catalog
+                variant = scene_variant_id(group) if directional else scene
+                if directional:
+                    ids = sorted(candidate_ids(group))
+                    if competitors.setdefault(variant, ids) != ids:
+                        raise ValueError("Conflicting pick candidates for scene {}".format(variant))
+                    catalog = catalog_for_episode(group, include_override=False)
+                    if _text(group.attrs.get("requested_object_id", "")) not in catalog:
+                        # Wait for the split before accepting a collection-only alias.
+                        extra = catalog_for_episode(group)
+                        overrides[source_id, name] = {k: v for k, v in extra.items() if k not in catalog}
+                else:
+                    catalog = _legacy_catalog(group)
+                if catalogs.setdefault(variant, catalog) != catalog:
+                    raise ValueError("Conflicting task descriptions for scene {}".format(variant))
                 eligible = (group.attrs.get("status") == "complete"
                             and group.attrs.get("end_reason") == "pick_complete"
                             and bool(group.attrs.get("pick_valid", False))
@@ -176,14 +206,21 @@ def build_pick_preferences(args: Args):
                     "eligible": eligible, "candidate_windows": len(grouped[name]),
                     "exclusion_reason": None, "other_grasps": [],
                 })
+                if directional:
+                    episodes[-1]["scene_variant_id"] = variant
 
     splits = assign_splits(episodes, args.train_fraction, args.validation_fraction, args.seed)
     episode_index = {}
     for row in episodes:
         row["split"] = splits[row["split_group_id"]]
         episode_index[row["source_id"], row["trajectory_id"]] = row
+        if directional and row["split"] == "train" and row["eligible"]:
+            catalog = catalogs[row["scene_variant_id"]]
+            for obj, prompt in overrides.get((row["source_id"], row["trajectory_id"]), {}).items():
+                catalog[obj] = min(prompt, catalog.get(obj, prompt))
     annotations = []
-    motions = {} if args.selection.enabled else None
+    use_approach = directional and args.directional.version == "v2"
+    motions = {} if use_selection or use_approach else None
     for path, source in zip(paths, sources):
         with h5py.File(path, "r") as handle:
             for name, candidates in candidates_by_source[source["source_id"]].items():
@@ -191,30 +228,37 @@ def build_pick_preferences(args: Args):
                 if not episode["eligible"]:
                     continue
                 group = handle["data/" + name]
+                variant = episode.get("scene_variant_id", episode["scene_id"])
                 labeled, audit = annotate_episode_with_audit(
-                    group, candidates, catalogs[episode["scene_id"]], args.label, motion_by_id=motions)
+                    group, candidates, catalogs[variant], label_config, motion_by_id=motions,
+                    candidate_objects=competitors.get(variant))
                 episode.update(audit)
                 if audit["exclusion_reason"]:
                     episode["eligible"] = False
                 for row in labeled:
                     row["split"] = episode["split"]
+                    if directional:
+                        row["scene_variant_id"] = variant
                     row["selected_for_training"] = False
                 annotations.extend(labeled)
     annotations.sort(key=lambda row: row["window_id"])
 
+    if use_approach:
+        discard_shared_motion(annotations, motions, args.directional.margin_m)
+        # Directional pairing uses only times and reset IDs, never simulator evidence.
+        motions = None
     selection_report = None
-    if args.selection.enabled:
+    if use_selection:
         selection_report = select_target_windows(
             annotations, motions, args.selection, min_progress=args.label.min_approach_progress,
             min_train_trajectories=args.min_train_trajectories,
-            window_limit=args.max_windows_per_trajectory_phase, max_cross_negatives=args.max_cross_negatives)
+            window_limit=limit, max_cross_negatives=args.max_cross_negatives)
     buckets = defaultdict(list)
     for row in annotations:
         if row["label_status"] == "auto_labeled":
             buckets[(row["source_id"], row["trajectory_id"], row["phase"])].append(row)
     for bucket in buckets.values():
         bucket.sort(key=lambda row: row["window_start"])
-        limit = args.max_windows_per_trajectory_phase
         selected = (np.linspace(0, len(bucket) - 1, limit, dtype=int).tolist()
                     if limit and len(bucket) > limit else range(len(bucket)))
         for index in selected:
@@ -230,6 +274,7 @@ def build_pick_preferences(args: Args):
         episode["selected_windows"] += int(window["selected_for_training"])
     groups_per_split = Counter(splits.values())
     report = {
+        "label_mode": args.label_mode,
         "episodes": len(episodes), "eligible_episodes": sum(row["eligible"] for row in episodes),
         "groups_per_split": {split: groups_per_split[split] for split in ("train", "validation", "test")},
         "episodes_per_split": _counts(episodes, "split"),
@@ -244,9 +289,20 @@ def build_pick_preferences(args: Args):
         "pairing": pair_report,
         "warnings": list(pair_report.get("warnings", [])),
     }
+    if use_approach:
+        labeled = [row for row in annotations if row["label_status"] == "auto_labeled"]
+        report["supervision"] = {
+            "labeled": _counts(labeled, "label_confidence"),
+            "selected": _counts(selected, "label_confidence"),
+            "earlier_attempts": sum(row["earlier_attempt"] for row in labeled),
+            "by_split": {split: _counts([r for r in selected if r["split"] == split], "label_confidence")
+                         for split in ("train", "validation", "test")},
+            "by_object": {obj: _counts([r for r in selected if r["window_target_object"] == obj], "label_confidence")
+                          for obj in sorted({r["window_target_object"] for r in selected})},
+        }
     if not selected:
         report["warnings"].append("No rule-supported windows; inspect abstentions before adjusting global rules.")
-    elif not any(row["phase"] in ("target_selection", "approach", "pregrasp") for row in selected):
+    elif not directional and not any(row["phase"] in ("target_selection", "approach", "pregrasp") for row in selected):
         report["warnings"].append("Only grasp windows survived; target-choice guidance is not established by these labels.")
     for split in ("train", "validation", "test"):
         if not groups_per_split[split]:
@@ -259,11 +315,17 @@ def build_pick_preferences(args: Args):
             raise ValueError("Input changed during processing: {}".format(path))
 
     config = dataclasses.asdict(args)
+    config["max_windows_per_trajectory_phase"] = limit
+    if directional:
+        del config["label"], config["selection"]
+    else:
+        del config["directional"]
     config["hdf5_path"] = sources[0]["path"]
     config["additional_hdf5_paths"] = [source["path"] for source in sources[1:]]
     config["output_dir"] = "."
     manifest = {
-        "schema": SCHEMA, "run_status": "complete", "label_version": LABEL_VERSION,
+        "schema": SCHEMA, "run_status": "complete",
+        "label_version": args.directional.label_version if directional else LABEL_VERSION,
         "sources": sources, "config": config, "catalogs": catalogs,
         "active_objects": pair_report["active_objects"],
         "files": {name: name + ".jsonl" for name in ("episodes", "windows", "matches", "pairs")},
@@ -271,9 +333,14 @@ def build_pick_preferences(args: Args):
         "label_semantics": "Weak labels for pick target compatibility; not place success or a calibrated Q value.",
         "pair_types": ["instruction_swap", "cross_trajectory"],
     }
-    if args.selection.enabled:
+    if use_selection:
         manifest["phase_sampling_weights"] = {"target_selection": 0.45, "approach": 0.35,
                                               "pregrasp": 0.15, "grasp": 0.05}
+    if directional:
+        manifest["candidate_objects"] = competitors
+    if use_approach:
+        manifest["approach"] = {"future_steps": LOOKAHEAD_WINDOWS * args.window_length,
+                                "weak_weight": APPROACH_WEIGHT, "strong_weight": 1.0}
     output.mkdir(parents=True, exist_ok=False)
     for name, rows in (("episodes", episodes), ("windows", annotations), ("matches", matches), ("pairs", pairs)):
         _write_jsonl(output / (name + ".jsonl"), rows)
@@ -281,6 +348,7 @@ def build_pick_preferences(args: Args):
     # Write the completed manifest last. A partially written directory is not loadable.
     _write_json(output / "manifest.json", manifest)
     print("Output: {}".format(output))
+    print("Window labels: {}".format(manifest["label_version"]))
     print("Episodes: {}; eligible: {}; groups: {}".format(
         report["episodes"], report["eligible_episodes"], report["groups_per_split"]))
     print("Episode exclusions after valid pick: {}".format(report["episode_exclusions"]))
@@ -288,6 +356,13 @@ def build_pick_preferences(args: Args):
         len(annotations), report["auto_labeled_windows"], len(selected)))
     print("Matches: {}; pairs: {} ({})".format(len(matches), len(pairs), _counts(pairs, "pair_type")))
     print("Selected phases: {}".format(report["selected_phases"]))
+    if directional:
+        if use_approach:
+            print("Selected supervision: {}".format(report["supervision"]["selected"]))
+        print("Abstentions: {}".format(report["abstention_reasons"]))
+        for split, counts in pair_report["split_counts"].items():
+            print("{}: instruction_swap={}, cross_trajectory={}".format(
+                split, counts["instruction_swap_pairs"], counts["cross_trajectory_pairs"]))
     if selection_report is not None:
         print("Target-selection links: {}; recovered windows: {}".format(
             selection_report["links_by_split"], selection_report["recovered_windows"]))

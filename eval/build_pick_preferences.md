@@ -7,16 +7,60 @@
 在仓库根目录运行（Python 3.8+，使用采集环境已有的 `numpy`、`h5py`、`tyro`）：
 
 ```bash
-python eval/build_pick_preferences.py --args.hdf5_path datasets/libero_cf_pick/object04_whole_complete.hdf5 --args.output_dir datasets/libero_cf_pick/object04_selection_preferences
+python eval/build_pick_preferences.py \
+  --args.hdf5_path datasets/libero_cf_pick/object04_fresh_01/picks.hdf5 \
+  --args.output_dir datasets/libero_cf_pick/object04_fresh_01/preferences_approach_v2
 ```
 
 输出目录必须尚不存在，避免覆盖已有划分或标注。重新试验规则时另选目录。无需先运行 `pick_action_windows.py` 或 `inspect_pick_data.py`；入口会直接调用窗口提取逻辑。
 
 合并多次采集的 HDF5 可以追加 `--args.additional_hdf5_paths path/to/supplement.hdf5`。相同 `split_group_id` 的重复轨迹始终进入同一集合。完全重复的路径或文件内容会被拒绝。原始 HDF5 和偏好目录需要一起保存；索引使用相对路径，保持目录相对关系即可跨机器移动。
 
-当前指令生成器适用于 Object04 这类 `in <物体> basket_1_contain_region` 任务。合法目标来自每条轨迹的 `task_spec_json.conditions`；遇到其他关系或无法唯一命名的同类物体会报错，不会猜测空间指令。
+## 默认规则 · 当前动作和接近趋势
 
-## 处理步骤
+默认使用 `--args.label_mode directional` 和 `--args.directional.version v2`。按初态分组划分后，从有效抓取轨迹提取完整执行的查询，默认每窗 5 步。抓错采集指令目标的轨迹也可使用。标注对象始终以首次稳定抓起的实例为候选，抓过其他物体则排除整条轨迹。含抓握接触、到达或跨过首次稳定抓取的窗口都跳过。旧版没有 `first_pick_observation_index` 的数据沿用 `pick_end_observation_index`。复现单窗口、只看末次尝试的规则可追加 `--args.directional.version v1`。
+
+**强监督，权重 1。** 标记为 `cosine_and_relative_progress`。
+
+设末端位移为 $v=p_{t+5}-p_t$，物体方向为 $r_i=x_i(t)-p_t$。使用三个空间维度，物体位置固定在窗口起点。计算每个候选物体的方向余弦 $c_i=\cos(v,r_i)$ 和距离缩短量 $d_i=\|r_i\|-\|r_i-v\|$。对实际抓取实例 $g$，以下三项都要达到同一个容差 $m$。
+
+1. 目标接近量 $d_g$。
+2. 方向优势 $\|v\|(c_g-\max_{i\ne g}c_i)$。乘以位移长度将余弦差转换成米。
+3. 相对接近量 $d_g-\max_{i\ne g}d_i$。
+
+容差 `--args.directional.margin_m` 默认为 0.002 米。两项优势各自和最强竞争者比较，竞争者可能不同。静止、方向无法定义或目标接近量不足的窗口直接跳过。可从 `windows.jsonl` 的 `evidence` 检查两项优势 `projected_margin_m` 和 `relative_progress_m`。
+
+**弱监督，权重 0.5。** 当目标接近量达标、优势不够明确且没有其他物体符合强监督条件时，检查以下证据。权重是第一版试验设定。
+
+1. 当前动作已有转向迹象。将上一窗和当前窗的位移缩到二者中较短的长度，在当前起点分别计算目标相对于竞争者的方向优势。相对两名最强竞争者的优势增量都须至少为 $m$。匀速直行或只改变速度都无法通过。
+2. 只用后续两个窗口确认趋势。默认取当前 5 步及之后 10 步，每 5 步到目标的距离都至少缩短 $m$，单步后退不超过 $m$。后续 10 步整体也须满足三项强监督条件。物体中心固定于当前窗起点，候选物体在此期间移动超过 $m$ 则跳过。
+3. 从前一窗开始到未来段结束须连续张爪、无抓握接触，且结束时尚未达到首次稳定抓取。缺少前后数据时不补帧。前后动作仅参与离线判断。训练始终读取当前窗起点图像、评价指令和实际执行的当前 5 步动作。窗口长度变化时前后范围按窗长同比变化。
+
+**重试和共享动作。** 末次重新张爪之前的窗口也可参与，但要求整窗夹爪打开，且本次闭爪时末端最靠近最终抓取物体，距离比第二近的物体至少小 $m$，且不超过目标与最近邻间距的一半。该几何条件只能近似判断失败尝试的对象。不同初态、布局和数据划分之间不比较共享动作。同一初态重复轨迹若抓取了不同对象，在首次尝试的同一时刻，起点间距不超过较短的位移长度、两段位移缩至该长度后相差不超过 $m$，则跳过难以区分的动作。两段运动长度均需达到 $m$。缺少可比重复轨迹时只能依靠单轨几何判断。
+
+两种监督都属于 `directed_motion`，默认无阶段配额，偏好对按两侧较小权重计算训练损失。仍只生成 `instruction_swap` 与 `cross_trajectory`。查看 `report.json` 的 `supervision`、`pairing.split_counts` 和 `windows.jsonl` 的 `abstain_reason`、`evidence.approach` 可核查强弱分布、跳过原因和转向依据。训练集中默认至少两条已筛选轨迹支持的类别才会进入配对。验证指标不按上述置信度加权。验证集若只有一种目标，无法检验跨轨迹排序。
+
+**指令与场景。** 使用 Object、Spatial、OOD 的 `task_spec_json.conditions` 确定所有几何竞争对象。根据 `following_condition`、记录的指令和 BDDL 初始关系区分实例。若两个黑碗缺少可核验的区分描述，或 OOD 场景中参照物已被替换，则保留它们参与几何比较，跳过缺少可靠指令的实例重标。同源场景沿用原始初态分组，配对另用 `scene_variant_id` 隔离不同的盘子任务布局。不要混用旧索引和新特征。切换规则后需用新目录重新导出特征并训练评分头。
+
+## 离线核查窗口标注
+
+生成偏好索引后，在仓库根目录运行下面的命令。Windows 和 Ubuntu 使用同一命令，依赖 Python 3.8+、`numpy`、`h5py` 和 `Pillow`。生成时保留偏好目录和原始 HDF5 的相对位置，脚本会核对文件哈希、查询步数与起点。
+
+```bash
+python eval/visualize_pick_windows.py --preferences-dir datasets/libero_cf_pick/object04_fresh_01/preferences_approach_v2
+```
+
+浏览器打开同级的 `preferences_approach_v2_review.html`。HTML 内嵌了画面、指令和标注，跨机器查看时只需复制该文件。重复运行用 `--output other_review.html` 指定新文件名。大批量数据可加 `--endpoints-only` 仅保存首尾帧，或用 `--summary-only` 只看统计，后者无需 Pillow。
+
+建议先按实际抓取物体筛选，检查距首次闭爪的覆盖率，再抽查弱监督。首次闭爪统计只含结束早于首次闭爪且无抓握接触的窗口。时间轴实色代表强监督，斜纹代表弱监督，灰色代表跳过。紫色虚线为离线标注使用的后续运动。
+
+1. **阶段分布** 按窗口起点除以首次稳定抓取步数，将整段 pick 三等分。前段为 [0, 1/3)，中段为 [1/3, 2/3)，后段从 2/3 开始。重试时间算在内。距离取起始帧末端到实际抓取实例中心的三维距离，分为 ≤10 cm、>10 至 20 cm、>20 cm。分段仅供分析。图表展示已标注窗口的构成，表格的标注率为该行已标注数除以候选数。每个索引窗口只计一次，与复用它的偏好对数量无关。
+2. **逐窗检查** 点击时间条或轨迹中的格子，切换主视角和腕部视角。5 步动作对应从 t 到 t+5 的 6 帧观测。左右方向键切换窗口。右侧展示索引中的结果和根据原始坐标复算的证据。下方投影用世界坐标，判定始终使用三维运动。采集指令可能与实际抓取对象不同。
+3. **抽查建议** 按实际抓取物体、数据划分和初态分别检查。先看前段已标注的窗口，再切到“按阶段”查看常见跳过原因。标记“合理”“存疑”“错误”后可再次点击取消。标记只保存在当前浏览器，建议导出 CSV 备份。导出范围为当前页面筛选结果，重置后从阶段分布页可导出全部。报告和标记均不会改写索引、HDF5 或训练标签。
+
+## 旧版阶段规则
+
+复现实验可指定 `--args.label_mode legacy`，仅适用于 Object 的篮筐任务。下列分阶段回溯、早期窗口选择和阶段权重只在这一模式生效。
 
 1. **按初态划分。** 使用 `split_group_id`，默认每个场景按初态数划分 70% train、10% validation、其余 test，随机种子 7。相同初态的重复 rollout、所有窗口和重标指令都随原组划分。
 2. **提取候选窗口。** 仅取已完成且确认有效 pick 的轨迹，包括抓错目标的轨迹。每个窗口是一次 query 实际执行的完整 5 步。短 query 跳过，不补零、不接入未执行 proposal。时间对齐损坏会报错。
@@ -35,7 +79,7 @@ python eval/build_pick_preferences.py --args.hdf5_path datasets/libero_cf_pick/o
 
 回溯规则不等同于精确的尝试分割，未明显退离或开夹的重试仍可能相连。自动标签是规则支持的弱标签，不是人工确认的意图。`label_weight` 默认为 approach/pregrasp 1.0、grasp 0.5；这是可调整的训练权重，不是正确概率。默认距离阈值的单位是米，可通过 `--help` 查看 `--args.label.*` 参数。
 
-## 早期窗口如何进入训练
+### 旧版早期窗口如何进入训练
 
 早期动作可能已经转向 salad，但机械臂离 BBQ 仍更近。程序允许这种窗口独立参加筛选。每个候选窗口仍用实际执行的 5 步，窗口起点无须落在原来的 18 cm 回溯范围内。以下默认值是 Object04 的试验起点。
 
@@ -60,7 +104,7 @@ python eval/build_pick_preferences.py --args.hdf5_path datasets/libero_cf_pick/o
 
 新索引只生成这两种偏好对。即使两条轨迹的初态完全相同，后来的相机图像通常也有差别，配对时始终保留各自的观测。
 
-有 K 个训练支持的目标时，普通窗口生成 1 个匹配样本、K−1 个不匹配样本及 K−1 个 `instruction_swap` 对。`target_selection` 只针对实际通过运动检查的竞争对象换指令和跨轨迹配对。普通阶段的跨轨迹负例优先同初态、相同开闭状态、接近的末端位置与物体布局。一个候选每被选用一次，距离排序代价增加 15 mm，减少反复使用最近邻。默认每个正窗口最多 2 个跨轨迹负例，可用 `--args.max_cross_negatives` 调整。配对在离线阶段固定。
+有 K 个训练支持的目标时，默认每个可配对窗口生成 1 个匹配样本、K−1 个不匹配样本及 K−1 个 `instruction_swap` 对。跨轨迹负例优先同初态，再按查询时间远近排序，两侧保留各自的观测和动作。默认每个正窗口最多 2 个跨轨迹负例，可用 `--args.max_cross_negatives` 调整。旧版 `target_selection` 只针对实际通过运动检查的竞争对象配对。
 
 虽然沿用了包含 place 的自然语言指令，**标签只表示 pick 目标匹配，不能用于宣称完整 pick-and-place 成功**。跨轨迹排序的准确率也不能单独证明固定观测下的动作梯度有效，后续仍需验证动作敏感性和在线引导效果。
 
@@ -118,7 +162,7 @@ negative = pair["negative"]
 ## 验证
 
 ```bash
-python -m unittest eval.test_build_pick_preferences eval.test_pick_window_labels eval.test_pick_target_selection eval.test_pick_preference_pairs eval.test_pick_preference_dataset eval.test_pick_action_windows
+python -m unittest eval.test_pick_directional eval.test_approach_pipeline eval.test_visualize_pick_windows eval.test_pick_instruction_catalog eval.test_build_pick_preferences eval.test_pick_window_labels eval.test_pick_target_selection eval.test_pick_preference_pairs eval.test_pick_preference_dataset eval.test_pick_action_windows
 ```
 
 测试使用临时 HDF5 和合成几何证据，不依赖模型/GPU。真实数据上的自动标签质量仍应通过抽查确认。

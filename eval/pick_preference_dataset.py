@@ -158,6 +158,8 @@ class PreferenceDataset:
                     raise ValueError("{}: {}_window_id differs from match".format(pair_id, side))
             positive_window = self._windows[positive["window_id"]]
             negative_window = self._windows[negative["window_id"]]
+            if positive_window.get("scene_variant_id") != negative_window.get("scene_variant_id"):
+                raise ValueError("{}: scene variants differ across pair".format(pair_id))
             pair_type = pair.get("pair_type")
             if pair_type == "instruction_swap":
                 if positive["window_id"] != negative["window_id"]:
@@ -217,6 +219,13 @@ class PreferenceDataset:
         return [pair_id for pair_id, pair in self._pairs.items()
                 if (split is None or pair["split"] == split)
                 and (pair_type is None or pair["pair_type"] == pair_type)]
+
+    def iter_review_windows(self):
+        """Yield every candidate once, including abstentions, with actual pair membership."""
+        paired = {pair[side + "_window_id"] for pair in self._pairs.values()
+                  for side in ("positive", "negative")}
+        for key, window in self._windows.items():
+            yield dict(copy.deepcopy(window), paired=key in paired)
 
     def load_match(self, match_id):
         match = _reference(self._matches, match_id, "load_match")

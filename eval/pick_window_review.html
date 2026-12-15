@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>抓取窗口核查</title>
+<style>
+:root{--ink:#172c3b;--muted:#597080;--border:#dbe3e8;--soft:#f4f7f9;--teal:#087562;--light:#e1f4ee;--rust:#ac4e17;--line:#e7edf0}
+*{box-sizing:border-box}
+body{background:#f2f5f8;color:var(--ink);font:14px/1.52 "Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;margin:0;font-variant-numeric:tabular-nums}
+header{background:#102d3c;color:white}
+main,.bar{max-width:1420px;margin:auto;padding:0 3%}
+.bar,.row,.tabs,.filters,.controls,.group,.legend,.label,.barTitle{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.bar{gap:26px;min-height:72px;padding-block:10px}
+.logo{display:flex;align-items:center;gap:11px;font-weight:700;font-size:19px;letter-spacing:1px}
+.logo svg{width:31px;color:#71d6c0}
+.tabs{gap:4px;background:#0b222e;border-radius:10px;padding:4px}
+.tabs button{color:#c8d9e1;border:none;background:none;font-size:14px;padding:7px 19px}
+.tabs button.active{background:#fff;color:#163746}
+#name{margin-left:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:34%;color:#b6cbd6;font-size:12px}
+button,select,input{font:inherit;color:inherit}
+button,select{padding:7px 12px;border-radius:7px;border:1px solid #d4dfe5;background:white;font-size:13px}
+button{cursor:pointer;font-weight:600;transition:background .12s}
+select{max-width:235px;cursor:pointer}
+button:hover:not(:disabled),select:hover{background:#edf4f7;border-color:#b6c8d4}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:3px solid #27a995;outline-offset:2px}
+button.accent,.group button.active,button.active{background:var(--teal);color:white;border-color:var(--teal)}
+button.accent:hover:not(:disabled),button.active:hover:not(:disabled){background:#076151}
+header .tabs .active:hover:not(:disabled),header .tabs button:hover:not(:disabled){background:#e1f4ee;color:#163746}
+#export{background:#244657;border:1px solid #456373;color:white;display:flex;align-items:center;gap:8px}
+#export:hover{background:#355e71}
+.filters{gap:9px;margin:20px 0}
+.filters label{color:var(--muted);font-size:13px;display:flex;align-items:center;gap:7px}
+.filters select{color:var(--ink)}
+#scope{margin-left:auto}
+main{padding-bottom:30px}
+article,.panel{border:1px solid var(--border);background:white;border-radius:13px;padding:19px 21px;min-width:0;box-shadow:0 2px 3px #19344903}
+h2,h3,p{margin:0}
+h2{font-size:17px}h3{font-size:14px}
+small,.sub,#scope,.foot{font-size:12px;color:var(--muted);font-weight:400}
+.hint{font-size:13px;color:var(--muted);margin-top:5px}
+.title{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.stack{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}
+.duo{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding:19px 6px}
+.metric{padding:0 22px}
+.metric+.metric{border-left:1px solid var(--border)}
+.metric strong{font-size:29px;line-height:1.5;display:block;letter-spacing:-.6px}
+.metric:first-child strong{color:var(--teal)}
+.metric strong span{font-size:14px;margin-left:6px;font-weight:500;letter-spacing:0;color:var(--muted)}
+.metric small{font-size:12px}
+.num{font-family:"Cascadia Mono",Consolas,monospace}
+.kicker{font-size:12px;font-weight:600;color:var(--teal);letter-spacing:.3px}
+.stageRows{margin-top:15px;display:grid;gap:6px}
+.stage{display:grid;grid-template-columns:74px 1fr 36px 50px;align-items:center;width:100%;gap:12px;padding:7px 4px;background:none;border:none;text-align:left;font-weight:500;font-size:14px}
+.stage span:nth-last-child(-n+2){text-align:right}
+.track{display:flex;height:15px;background:#eef3f6;border-radius:4px;overflow:hidden;width:100%}
+.seg{display:block;height:100%}
+.legend{gap:5px 18px;margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
+.dot{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:7px;vertical-align:1px}
+.tag{display:inline-flex;align-items:center;gap:4px;font-size:12px;padding:4px 9px;border-radius:5px;background:#edf2f6;color:#456073;font-weight:600}
+.good{color:var(--teal);background:var(--light)}
+.warn{color:var(--rust);background:#fff0df}
+.tableWrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px;text-align:right;margin-top:10px;white-space:nowrap}
+th,td{padding:9px 11px;border-bottom:1px solid var(--line)}
+th{font-weight:500;color:var(--muted);background:#f4f7f9;font-size:12px}
+th:first-child,td:first-child{text-align:left}
+tbody tr:last-child td{border:none}
+td strong{font-weight:650}
+.gridLine{display:grid;grid-template-columns:110px 178px minmax(180px,1fr) 86px 60px;align-items:center;gap:12px;border-bottom:1px solid var(--line);padding:7px 0;min-width:720px}
+.gridLine:last-child{border:0}
+.gridLine>span:nth-last-child(-n+2){text-align:right}
+.laneWrap{max-height:460px;overflow:auto;margin-top:12px}
+.laneHeader{position:sticky;top:0;z-index:2;background:white}
+.laneHeader div{display:flex}
+.laneHeader div span{width:33.333%;text-align:center}
+.rail{position:relative;height:20px;border-radius:4px;background:#f3f6f8;overflow:hidden}
+.rail::before,.rail::after{content:"";position:absolute;left:33.33%;top:0;bottom:0;border-left:1px dashed #50637488;z-index:1;pointer-events:none}
+.rail::after{left:66.66%}
+.tile{position:absolute;top:1px;bottom:1px;min-width:2px;box-shadow:inset 0 0 0 1px #fff;border:none;border-radius:3px;padding:0;background:var(--c)}
+.tile:hover:not(:disabled),.tile.focus{background:var(--c);box-shadow:inset 0 0 0 2px #102d3c;z-index:2}
+.tile.weak,.tile.weak:hover:not(:disabled),.swatch.weak{background-image:repeating-linear-gradient(-45deg,#ffffff55 0 3px,transparent 3px 8px)}
+.swatch{display:inline-block;background:#20669d;width:22px;height:12px;vertical-align:-1px;margin:0 4px;border-radius:2px}
+.tag.weak{background:#e8eefc;color:#205c99}
+.tile:focus-visible{outline-offset:-3px;z-index:2}
+.rail.big{height:32px;margin:12px 0 7px}
+.rail.big button{font-size:11px;font-weight:500;color:#345064;overflow:hidden}
+.rail.big button.yes{color:white;text-shadow:0 1px 2px #102d3c}
+.gridLine button.link,.text{background:none;border:0;color:var(--teal);padding:1px 0;text-align:left}
+#byStage button.text,#byClose button.text{font-weight:500}
+.controls{gap:8px}
+.controls select{max-width:210px}
+.end{margin-left:auto}
+.group{gap:4px}
+.group button{font-weight:500;padding:5px 10px}
+#reviewHead .title{margin-top:14px}
+#reviewHead .rail{margin-bottom:4px}
+#reviewHead .hint{margin-top:9px}
+.reviewGrid{display:grid;grid-template-columns:minmax(0,1.85fr) minmax(340px,1fr);gap:16px}
+.shots{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:14px 0}
+figure{margin:0;min-width:0}
+.shots img{display:block;width:100%;aspect-ratio:1;object-fit:contain;background:#e9eef3;border-radius:9px}
+figcaption{font-size:12px;color:var(--muted);margin-bottom:6px}
+#slider{accent-color:var(--teal);min-width:80px;flex:1}
+#plot{width:100%;display:block;max-height:310px}
+#plot text{font-family:inherit;font-size:12px}
+.note{font-size:12px;line-height:1.65;color:var(--muted);background:var(--soft);border-radius:8px;padding:9px 12px;margin-top:11px;overflow-wrap:anywhere}
+.reason{margin-top:10px;font-size:14px}
+#objects td{padding-block:8px}
+#objects tr.actual{background:#e8f7f1}
+#objects tr:hover{background:#eaf1f7}
+#objects td:first-child{white-space:normal;overflow-wrap:anywhere;min-width:105px}
+.objectNo{display:inline-block;border:1px solid #c5d4df;border-radius:50%;width:20px;height:20px;line-height:18px;text-align:center;font-size:11px;font-weight:bold;margin-right:5px}
+.pass{color:var(--teal);font-weight:650}
+.fail{color:var(--rust);font-weight:650}
+#flags{margin-top:14px}
+.foot{margin-top:18px}
+#prompt{overflow-wrap:anywhere}
+#zero{padding:45px;text-align:center}
+[hidden]{display:none!important}
+@media(max-width:1100px){
+ .bar{gap:14px} #name{display:none} #export{margin-left:auto}
+ .metric{padding:0 12px}.metric strong{font-size:25px}
+ .reviewGrid{grid-template-columns:minmax(0,1.5fr) minmax(320px,1fr)}
+ article,.panel{padding:16px} th,td{padding:8px}
+ .stage{gap:7px;grid-template-columns:68px 1fr 33px 48px}
+}
+@media(max-width:850px){
+ .duo,.reviewGrid{grid-template-columns:minmax(0,1fr)}
+ .metrics{grid-template-columns:1fr 1fr;gap:16px 0;padding:16px 5px}
+ .metric:nth-child(3){border:0}.metric small{display:block}
+ .filters{margin:12px 0}.filters label{display:grid;gap:4px;flex:1}
+ .filters select{max-width:100%;width:100%;min-width:80px}
+ #scope{margin-left:0}.stack,.duo{gap:12px}
+}
+@media(max-width:570px){
+ .bar{gap:9px}.tabs{order:3;width:100%}.tabs button{flex:1}.logo{font-size:16px}
+ article,.panel{padding:12px}.metric strong{font-size:22px}.metric{padding:0 8px}
+ .metric strong span{font-size:12px;margin-left:3px}
+ .filters label{flex:1 0 40%}.barTitle,.controls{gap:6px}.controls select{max-width:46%}
+ .group button{font-size:12px;padding:6px 8px}.end{margin-left:0}.row{gap:6px}
+}
+</style>
+</head>
+<body>
+<header><div class="bar">
+ <div class="logo"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M3 10V4h6M23 4h6v6M29 22v6h-6M9 28H3v-6M9 21l6-6 4 3 4-9"/><circle cx="9" cy="21" r="2" fill="currentColor"/></svg>抓取窗口核查</div>
+ <nav class="tabs"><button id="overviewBtn">阶段分布</button><button id="reviewBtn">逐窗检查</button></nav>
+ <span id="name"></span>
+ <button id="export"><svg viewBox="0 0 20 20" width="16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M10 2v11m-4-4 4 4 4-4M3 12v5h14v-5"/></svg>导出 CSV</button>
+</div></header>
+<main>
+ <div class="filters">
+   <label id="taskLabel">任务<select id="task"></select></label>
+   <label>数据划分<select id="split"></select></label>
+   <label>实际抓取<select id="target"></select></label>
+   <label>初态编号<select id="init"></select></label>
+   <button id="reset">重置</button><span class="sub" id="scope"></span>
+ </div>
+ <section id="zero" hidden class="panel">当前筛选下没有窗口，请调整条件或重置。</section>
+ <section id="overview" class="stack">
+   <div id="metrics" class="metrics panel"></div>
+   <div class="duo">
+    <article><div class="title"><h2>已标注窗口出现在什么时候？</h2><span class="tag">时间进度</span></div>
+      <p class="hint">按窗口起点到首次稳定抓取的相对进度三等分</p><div id="timeChart"></div>
+    </article>
+    <article><div class="title"><h2>离抓取物体还有多远？</h2><span class="tag">三维距离</span></div>
+      <p class="hint">窗口起点，末端到实际抓取物体中心的直线距离</p><div id="distChart"></div>
+    </article>
+   </div>
+   <article><div class="title"><h2>目标与时间分布</h2><span class="sub">每个窗口只计一次 · 点击图中条形可检查对应窗口</span>
+    <div class="group" id="groupBy"><button class="active" data-group="cross">按物体</button><button data-group="byStage">按阶段</button><button data-group="byClose">首次闭爪前</button></div></div>
+    <div class="tableWrap" id="cross"></div>
+    <div class="tableWrap" id="byStage" hidden></div>
+    <div class="tableWrap" id="byClose" hidden></div>
+   </article>
+   <article>
+     <div class="title"><h2>逐条轨迹</h2><div class="sub"><span id="strengthLegend" hidden><span class="swatch"></span>强监督　<span class="swatch weak"></span>弱监督　</span><span class="dot" style="background:#cfdae3"></span>跳过　虚线为时间三等分边界</div></div>
+     <p class="hint">每格是一次完整查询。点击可看首尾画面与标注依据。末端留白表示没有完整窗口。</p>
+     <div id="lanes" class="laneWrap"></div>
+   </article>
+ </section>
+ <section id="review" class="stack" hidden>
+  <article id="reviewHead">
+   <div class="controls">
+    <select id="demo" aria-label="轨迹"></select>
+    <select id="status" aria-label="窗口状态">
+     <option value="">全部候选</option><option value="label">已标注</option><option value="no">已跳过</option>
+     <option value="strong">强监督</option><option value="weak">弱监督</option><option value="earlier">末次尝试之前的标注</option>
+     <option value="paired">已进入偏好对</option><option value="unused">已标注但未入对</option>
+     <option value="edge">接近阈值 ±1 mm</option><option value="marked">已复核</option><option value="issue">存疑或错误</option>
+    </select>
+    <select id="phase" aria-label="时间阶段、距离或距首次闭爪步数"></select>
+    <select id="reason" aria-label="跳过原因"></select>
+    <div class="row end"><button id="prev" title="左方向键">← 上一窗</button><span id="count" class="sub"></span><button id="next" title="右方向键">下一窗 →</button></div>
+   </div>
+   <div id="current"></div>
+  </article>
+  <div id="details" class="stack">
+   <div class="reviewGrid">
+    <article>
+     <div class="title"><h2>窗口画面</h2><div class="group" id="camera"><button data-cam="0" class="active">主视角</button><button data-cam="1">腕部视角</button></div></div>
+     <div class="shots">
+      <figure><figcaption id="imgLeft"></figcaption><img id="before" alt="窗口起点"></figure>
+      <figure><figcaption id="imgRight"></figcaption><img id="after" alt="当前观测帧"></figure>
+     </div>
+     <div class="row" id="transport"><button id="play" class="accent">▶ 播放</button><input id="slider" type="range" aria-label="逐帧查看"><button id="last">末帧</button></div>
+     <div class="note" id="prompt"></div>
+    </article>
+    <article><div class="title"><h2>标注依据</h2><span id="result" class="tag"></span></div>
+     <div id="judgment"></div>
+     <div class="tableWrap" id="gates"></div>
+     <div id="trend" class="note" hidden></div>
+     <div id="explain" class="note"></div>
+     <div class="title" id="flags"><h3>人工核查</h3><div id="choices" class="group"><button data-mark="合理">合理</button><button data-mark="存疑">存疑</button><button data-mark="错误">错误</button></div></div>
+     <div class="hint" id="saved"></div>
+    </article>
+   </div>
+   <div class="duo">
+    <article><div class="title"><h2>末端运动方向</h2>
+     <div class="group" id="planes"><button data-plane="auto" class="active">自动</button><button data-plane="XY">XY</button><button data-plane="XZ">XZ</button><button data-plane="YZ">YZ</button></div></div>
+     <svg id="plot" viewBox="0 0 530 276" role="img" aria-label="世界坐标系下的末端轨迹和物体位置"></svg>
+     <div class="sub" id="vector"></div>
+    </article>
+    <article><div class="title"><h2>候选物体</h2><span class="sub">编号与投影图对应 · 长度单位 mm</span></div>
+      <div class="tableWrap" id="objects"></div>
+      <p class="hint">绿色行是实际抓取物体。距离缩短为正表示靠近，物体坐标固定在窗口开始时。</p>
+    </article>
+   </div>
+  </div>
+ </section>
+ <footer id="foot" class="foot"></footer>
+</main>
+<!--PICK_DATA-->
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const data = JSON.parse($("pick-data").textContent);
+const rows = data.windows, episodes = data.episodes;
+const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
+const names = ["前段","中段","后段"], distances = ["≤10 cm","10–20 cm",">20 cm"];
+const closeBins = ["1–10 步","11–20 步","21–30 步","31–40 步",">40 步"];
+const strengths = {strong:"强监督",weak:"弱监督",legacy:"已标注"};
+const reasons = {
+  before_last_attempt:"最后一次重新张爪之前", grasp_or_pick_window:"抓握接触或到达稳定抓取", insufficient_motion:"末端位移不足",
+  undefined_object_direction:"物体方向无法确定", insufficient_target_progress:"目标接近量不足",
+  local_target_not_confirmed:"局部运动未明确指向最终目标", ambiguous_motion:"方向或接近优势不足",
+  multiple_grasp_targets:"轨迹抓过多个物体", picked_object_outside_catalog:"物体无可靠指令",
+  first_pick_geometry_not_supported:"抓取高度或位置异常", invalid_first_pick_event:"抓取事件无效",
+  gripper_closed:"窗口内有闭爪动作", unconfirmed_retry:"此前尝试的目标未确认", shared_motion:"运动仍难以区分目标",
+  different_target:"当前动作明确指向其他物体", no_direction_change:"方向变化不足", insufficient_future:"后续动作不足", future_not_confirmed:"后续运动未确认目标",
+  interrupted_progress:"接近过程不连续", moving_object:"物体发生位移", no_previous_motion:"缺少前序运动证据",
+  outside_last_supported_attempt:"不在最后一次有效尝试内", target_not_distinguishable:"目标不明确",
+  insufficient_target_directed_motion:"朝目标运动不足",other_object_motion:"其他物体移动",other_object_contact:"接触其他物体"
+};
+const splitName = {train:"训练集", validation:"验证集", test:"测试集"};
+const fmt = (v,n=1) => v==null?"—":v.toFixed(n);
+const pct = (n,d) => d ? fmt(100*n/d)+"%" : "—";
+const unique = items => Array.from(new Set(items));
+const median = values => {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a,b)=>a-b);
+  return (sorted[Math.floor((values.length-1)/2)] + sorted[Math.floor(values.length/2)])/2;
+};
+const count = (list, fn) => list.filter(fn).length;
+const objects = unique(rows.map(w=>w.target)).sort();
+const palette = ["#20669d","#0a917b","#be742a","#8356a7","#bf4968","#50792d","#337e96","#8d6845"];
+const color = obj => palette[objects.indexOf(obj)%palette.length];
+const dot = obj => `<span class="dot" style="background:${color(obj)}"></span>${esc(obj)}`;
+const episodesMap = new Map();
+rows.forEach((w,i)=>{
+  w.index=i;
+  if(!episodesMap.has(w.episode)) episodesMap.set(w.episode,[]);
+  episodesMap.get(w.episode).push(w);
+});
+const option = (value,label) => `<option value="${esc(value)}">${esc(label)}</option>`;
+function options(id, heading, list, describe=s=>s){
+  $(id).innerHTML=option("",heading)+list.map(k=>option(k,describe(k))).join("");
+}
+let scope=rows, filtered=[], position=0, current=null, camera=0, plane="auto", timer=null;
+let savedEpisode=-1, media=null, marks={}, persistent=true;
+const storageKey="pick-review:"+location.pathname+":"+data.version+":"+data.margin+":"+unique(rows.map(w=>w.source)).join(",");
+try {marks=JSON.parse(localStorage.getItem(storageKey)||"{}")||{};} catch(e){persistent=false;}
+const labelFor = w => w.label ? w.label : (reasons[w.reason] || w.reason || "已跳过");
+const setActive = (box, key, value) => $(box).querySelectorAll("button").forEach(b=>{
+  b.classList.toggle("active",b.dataset[key]===String(value));
+  b.setAttribute("aria-pressed",b.classList.contains("active"));
+});
+const taskList=unique(episodes.map(e=>e.task)).sort();
+options("task","全部任务",taskList);
+$("taskLabel").hidden=taskList.length===1;
+options("split","全部集合",unique(rows.map(w=>w.split)),s=>splitName[s]||s);
+options("target","全部物体",objects);
+options("init","全部初态",unique(episodes.map(e=>e.init)).sort((a,b)=>a-b));
+options("reason","全部原因",unique(rows.map(w=>w.reason).filter(Boolean)),s=>reasons[s]||s);
+$("phase").innerHTML=option("","全部阶段 / 距离")+names.map((n,i)=>option("t"+i,n)).join("")+distances.map((n,i)=>option("d"+i,n)).join("")+
+  closeBins.map((n,i)=>option("c"+i,"首次闭爪前 "+n)).join("");
+$("name").textContent=data.name;
+$("name").title=data.name;
+$("status").querySelector('[value="edge"]').disabled=data.margin==null;
+const graded=data.graded;
+$("strengthLegend").hidden=!graded;
+for(const s of ["strong","weak","earlier"]) if(!graded) $("status").querySelector('[value="'+s+'"]').remove();
+$("foot").textContent="当前索引 · "+data.name+"   /   "+(data.version||"历史标注")+"　　时间分段仅用于核查，不参与训练。仅统计索引中的完整候选窗口。";
+
+function lane(ws, selected=null){
+  const first=ws[0].first;
+  return ws.map(w=>{
+    const left=100*w.start/first;
+    const width=100*(Math.min(first,w.end)-w.start)/first;
+    const tip=`${w.demo} · ${w.start}–${w.end} · ${graded&&w.label?strengths[w.strength]+" · ":""}${labelFor(w)} · ${fmt(w.distance_mm/10)} cm`;
+    if(width<=0) return "";
+    return `<button class="tile${w.label?" yes":""}${w.strength==="weak"?" weak":""}${selected===w?" focus":""}" data-id="${w.index}" title="${esc(tip)}" aria-label="${esc(tip)}" style="--c:${w.label?color(w.target):"#cfdae3"};left:${left}%;width:${width}%">${selected && width>=4?w.start:""}</button>`;
+  }).join("");
+}
+function chart(container, labels, key, prefix, accepted, targets){
+  const groups=labels.map((_,k)=>accepted.filter(w=>w[key]===k));
+  const max=Math.max(1,...groups.map(a=>a.length));
+  $(container).innerHTML='<div class="stageRows">'+groups.map((a,i)=>{
+    const segments=targets.map(obj=>{
+      const n=count(a,w=>w.target===obj);
+      return `<span class="seg" style="background:${color(obj)};width:${100*n/max}%" title="${esc(obj)} · ${n}"></span>`;
+    }).join("");
+    return `<button class="stage" data-phase="${prefix+i}" ${!a.length?"disabled":""}>
+      <span>${esc(labels[i])}</span><span class="track">${segments}</span><strong>${a.length}</strong><span class="sub">${pct(a.length,accepted.length)}</span></button>`;
+  }).join("")+'</div><div class="legend sub">'+targets.map(obj=>`<span>${dot(obj)}</span>`).join("")+"</div>";
+}
+function metric(title,n,unit,foot){
+  return `<div class="metric"><h3>${title}</h3><strong>${n}<span>${unit}</span></strong><small>${foot}</small></div>`;
+}
+function renderOverview(){
+  const yes=scope.filter(w=>w.label);
+  const strengthHeaders=graded?"<th>强监督</th><th>弱监督</th>":"";
+  const strengthCells=y=>graded?`<td>${count(y,w=>w.strength==="strong")}</td><td>${count(y,w=>w.strength==="weak")}</td>`:"";
+  const targets=objects.filter(obj=>scope.some(w=>w.target===obj));
+  const ids=unique(scope.map(w=>w.episode));
+  const p=median(yes.map(w=>100*w.start/w.first)), d=median(yes.map(w=>w.distance_mm/10));
+  const left=median(yes.map(w=>w.first-w.start));
+  const strengthCounts=graded?`　强 ${count(yes,w=>w.strength==="strong")} · 弱 ${count(yes,w=>w.strength==="weak")}`:"";
+  $("metrics").innerHTML=metric("已标注 / 候选窗口",yes.length,"/ "+scope.length,"标注比例 "+pct(yes.length,scope.length)+strengthCounts)
+    +metric("有标注的轨迹",unique(yes.map(w=>w.episode)).length,"/ "+ids.length,"首个窗口入选 "+count(yes,w=>w.start===0)+" / "+count(scope,w=>w.start===0))
+    +metric("标注起点进度中位数",fmt(p),"%","距首次稳定抓取还剩 "+fmt(left,left%1===0?0:1)+" 步（中位数）")
+    +metric("起点距离中位数",fmt(d),"cm","入对 "+count(scope,w=>w.paired)+" 窗 · 通过筛选 "+count(scope,w=>w.selected)+" 窗");
+  chart("timeChart",names,"third","t",yes,targets);
+  chart("distChart",distances,"distance_bin","d",yes,targets);
+  const tr=(a,title)=>{
+    const y=a.filter(w=>w.label);
+    return `<tr><td>${title}</td><td>${a.length}</td><td><strong>${y.length}</strong></td>${strengthCells(y)}<td>${pct(y.length,a.length)}</td>`+
+      names.map((_,i)=>`<td>${count(y,w=>w.third===i)}</td>`).join("")+
+      `<td>${fmt(median(y.map(w=>w.distance_mm/10)))}</td><td>${count(a,w=>w.paired)}</td></tr>`;
+  };
+  $("cross").innerHTML=`<table><thead><tr><th>实际抓取</th><th>候选</th><th>已标注</th>${strengthHeaders}<th>标注率</th><th>前段</th><th>中段</th><th>后段</th><th>距离中位数 (cm)</th><th>已入对</th></tr></thead><tbody>`+
+    targets.map(t=>tr(scope.filter(w=>w.target===t),dot(t))).join("")+
+    (targets.length>1?tr(scope,"<strong>全部目标</strong>"):"")+"</tbody></table>";
+  function stageTable(bins,heading,key,prefix){
+    const body=bins.map((name,i)=>{
+      const a=scope.filter(w=>w[key]===i), y=a.filter(w=>w.label);
+      const phase=prefix+i;
+      const inspect=a.length?`<button class="text" data-phase="${phase}" data-all="1">${esc(name)}</button>`:esc(name);
+      const skipped=new Map();
+      for(const w of a) if(!w.label) skipped.set(w.reason,(skipped.get(w.reason)||0)+1);
+      const causes=[...skipped].sort((x,z)=>z[1]-x[1]).slice(0,2).map(([k,n])=>
+        `<button class="text" data-phase="${phase}" data-cause="${esc(k)}">${esc(reasons[k]||k||"其他")} (${n})</button>`).join("　");
+      return `<tr><td>${inspect}</td><td>${a.length}</td><td>${y.length}</td>${strengthCells(y)}<td>${pct(y.length,a.length)}</td>`+
+        `<td>${fmt(median(y.map(w=>w.distance_mm/10)))}</td><td>${causes||"—"}</td></tr>`;
+    });
+    return `<table><thead><tr><th>${heading}</th><th>候选</th><th>已标注</th>${strengthHeaders}<th>标注率</th><th>已标注距离中位数 (cm)</th><th>主要跳过原因 · 点击查看</th></tr></thead><tbody>`+
+      body.join("")+"</tbody></table>";
+  }
+  $("byStage").innerHTML=stageTable(names,"时间段","third","t");
+  $("byClose").innerHTML=stageTable(closeBins,"距首次闭爪","close_bin","c")+
+    '<p class="hint">按窗口起点距首次闭爪指令生效的步数统计。仅含结束于首次闭爪前且全程无抓握接触的完整窗口。点击步数可查看该段全部候选。</p>';
+  $("lanes").innerHTML=`<div class="gridLine laneHeader sub"><span>轨迹 / 初态</span><span>实际抓取</span><div><span>前段</span><span>中段</span><span>后段</span></div><span>标注 / 候选</span><span>抓取步</span></div>`+
+    ids.map(i=>{
+      const a=episodesMap.get(i), w=a[0], e=episodes[i], view=a.find(v=>v.label)||w;
+      return `<div class="gridLine"><button class="link" data-id="${view.index}" title="${esc(e.file)} · ${esc(e.task)}">${esc(w.demo)} <small> / ${e.init}</small></button>
+        <span class="sub">${dot(w.target)}</span><div class="rail">${lane(a)}</div>
+        <span>${count(a,v=>v.label)} / ${a.length}</span><span class="sub">${w.first}</span></div>`;
+    }).join("");
+}
+function chooseScope(){
+  const list=["task","target","init","split"];
+  scope=rows.filter(w=>list.every(k=>!$(k).value||String(k==="init"||k==="task"?episodes[w.episode][k]:w[k])===$(k).value));
+  const ids=unique(scope.map(w=>w.episode));
+  const multiple=unique(ids.map(i=>episodes[i].source)).length>1;
+  options("demo","全部轨迹",ids,i=>{
+    const e=episodes[i];
+    return `${e.demo} · 初态 ${e.init} / 重复 ${e.repeat}`+(multiple?" · "+e.file:"");
+  });
+  $("scope").textContent=`${ids.length} 条轨迹　·　${scope.length} 个窗口`;
+  $("zero").hidden=scope.length>0;
+  if(scope.length) renderOverview();
+  changeTab($("reviewBtn").classList.contains("active"));
+}
+function changeTab(review){
+  stopPlayback();
+  $("overviewBtn").classList.toggle("active",!review);
+  $("reviewBtn").classList.toggle("active",review);
+  $("overview").hidden=review||!scope.length;
+  $("review").hidden=!review||!scope.length;
+  if(review&&scope.length) applyFilters();
+}
+function clearDetail(){
+  for(const key of ["demo","phase","status","reason"]) $(key).value="";
+}
+function matchFilter(w){
+  const p=$("phase").value, s=$("status").value;
+  if($("demo").value!=="" && +$("demo").value!==w.episode) return false;
+  if(p && w[{t:"third",c:"close_bin",d:"distance_bin"}[p[0]]]!==+p[1]) return false;
+  if($("reason").value && w.reason!==$("reason").value) return false;
+  if(s==="edge") return data.margin!=null && (w.label||w.reason==="ambiguous_motion"||w.reason==="insufficient_target_progress")
+    && w.metrics.every(v=>v!=null) && Math.abs(Math.min(...w.metrics)-data.margin)<=1;
+  if(s==="marked") return !!marks[w.id];
+  if(s==="issue") return ["存疑","错误"].includes(marks[w.id]);
+  if(s==="weak"||s==="strong") return w.strength===s;
+  if(s==="earlier") return !!w.label&&w.before_last;
+  return !s || (s==="no"&&!w.label) || (s==="label"&&w.label) || (s==="paired"&&w.paired) || (s==="unused"&&w.label&&!w.paired);
+}
+function applyFilters(){
+  filtered=scope.filter(matchFilter);
+  position=filtered.indexOf(current);
+  if(position<0) position=0;
+  renderCurrent();
+}
+function openWindow(w){
+  if(!matchFilter(w)) clearDetail();
+  current=w;
+  changeTab(true);
+}
+function stopPlayback(){
+  clearInterval(timer);
+  timer=null;
+  $("play").textContent="▶ 播放";
+}
+function showFrame(t){
+  const w=current;
+  if(savedEpisode!==w.episode){
+    media=JSON.parse($("frames-"+w.episode).textContent);
+    savedEpisode=w.episode;
+  }
+  $("slider").value=t;
+  $("before").src=media[w.start][camera];
+  $("after").src=media[t][camera];
+  $("imgLeft").textContent=`起点 · t = ${w.start}`;
+  $("imgRight").textContent=`${t===w.end?"终点":"当前帧"} · t = ${t}　（+${t-w.start} 步）`;
+}
+function plot(w){
+  const delta=w.path[w.path.length-1];
+  const axes=["X","Y","Z"], modes=["XY","XZ","YZ"];
+  const auto=modes[delta.map(Math.abs).reverse().indexOf(Math.min(...delta.map(Math.abs)))];
+  const [a,b]=Array.from(plane==="auto"?auto:plane,c=>axes.indexOf(c));
+  const pts=w.path.concat(w.future_path,w.objects.map(o=>o.pos));
+  const values=i=>pts.map(p=>p[i]), lo=i=>Math.min(...values(i)), hi=i=>Math.max(...values(i));
+  const scale=Math.min(476/Math.max(1,hi(a)-lo(a)),222/Math.max(1,hi(b)-lo(b)),4);
+  const cx=(lo(a)+hi(a))/2, cy=(lo(b)+hi(b))/2;
+  const x=p=>265+(p[a]-cx)*scale, y=p=>138-(p[b]-cy)*scale;
+  const interval=[1,2,5,10,20,50,100,200,500,1000].find(i=>i*scale>=43)||1000;
+  const size=interval*scale, origin=w.path[0], final=w.path[w.path.length-1];
+  const line=w.path.map(p=>[x(p),y(p)].join(",")).join(" ");
+  const future=w.future_path.map(p=>[x(p),y(p)].join(",")).join(" ");
+  const target=w.objects.find(o=>o.name===w.target);
+  const circles=w.objects.map((o,i)=>{
+    const attr=o===target?'fill="#087562" stroke="#075b4e"':'fill="#ffffff" stroke="#8198a8"';
+    return `<g transform="translate(${x(o.pos)} ${y(o.pos)})"><title>${i+1} · ${esc(o.name)}</title><circle r="11" ${attr}/><text text-anchor="middle" fill="${o===target?"white":"#314e61"}" y="4">${i+1}</text></g>`;
+  });
+  const ti=w.objects.indexOf(target);
+  circles.push(circles.splice(ti,1)[0]);
+  $("plot").innerHTML=`<defs><pattern id="grid" width="${size}" height="${size}" x="${x(origin)}" y="${y(origin)}" patternUnits="userSpaceOnUse">
+   <path d="M${size} 0H0V${size}" stroke="#d4e0e8" stroke-width="1.2" fill="none"/></pattern>
+   <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="3" markerHeight="3" orient="auto-start-reverse">
+    <path d="M0 0L10 5L0 10Z" fill="#c65319"/></marker></defs>
+   <rect x="1" y="8" width="528" height="260" rx="8" fill="#f6f9fb"/>
+   <rect x="1" y="8" width="528" height="260" rx="8" fill="url(#grid)"/>
+   <path d="M${x(origin)},${y(origin)}L${x(target.pos)},${y(target.pos)}" stroke="#087562" stroke-width="1.6" stroke-dasharray="5 4"/>
+   ${circles.join("")}
+   ${future?`<polyline points="${future}" fill="none" stroke="#6554ad" stroke-dasharray="5 3" stroke-width="3" stroke-linejoin="round"/>`:""}
+   <polyline points="${line}" fill="none" stroke="#c65319" stroke-width="4" marker-end="url(#arrow)" stroke-linejoin="round"/>
+   <circle cx="${x(origin)}" cy="${y(origin)}" r="4.5" stroke="white" stroke-width="1.5" fill="#25394b"><title>末端起点</title></circle>
+   <circle cx="${x(final)}" cy="${y(final)}" r="2" fill="#c65319"><title>末端终点</title></circle>`;
+  $("vector").textContent=`世界坐标 ${axes[a]} → / ${axes[b]} ↑　每格 ${interval} mm　·　黑点为起点，橙线为当前动作，绿虚线指向抓取物。${future?"紫虚线为后续运动，仅用于标注。":""}末端位移 (X, Y, Z) = (${delta.map(v=>fmt(v)).join(", ")}) mm`;
+}
+function futureMetrics(w){
+  return ["future_progress_m","future_projected_margin_m","future_relative_progress_m"].map(k=>
+    w.approach[k]==null?null:1000*w.approach[k]);
+}
+function evidence(w){
+  const margin=data.margin;
+  const names=["目标距离缩短","方向优势 × 位移长度","距离缩短优势"];
+  const weak=w.strength==="weak", a=w.approach;
+  $("result").className="tag "+(weak?"weak":w.label?"good":"warn");
+  $("result").textContent=!w.label?"已跳过":graded?`${strengths[w.strength]} · 权重 ${fmt(w.weight)}`:"已标注";
+  $("judgment").innerHTML=`<div class="reason"><strong>${esc(labelFor(w))}</strong>　<span class="sub">${w.paired?"已进入偏好对":w.selected?"通过筛选，未入对":"未进入偏好对"}</span></div>`+
+    (w.reason?`<div class="sub">${esc(w.reason)}</div>`:"")+
+    (w.before_last?'<div class="sub">位于末次尝试之前，此后夹爪曾重新张开。</div>':"")+
+    (w.retry_close!=null?`<div class="sub">第 ${esc(w.retry_close)} 步闭爪时推断的目标为 ${esc(w.retry_target||"未知")}。</div>`:"");
+  if(w.shared_with){
+    const other=rows.find(v=>v.id===w.shared_with);
+    if(other){
+      const link=scope.includes(other)?`<button class="text" data-id="${other.index}">检查该窗口</button>`:"清除物体筛选可对照";
+      $("judgment").innerHTML+=`<div class="sub">与 ${esc(other.demo)} 在第 ${other.start} 步的运动相似，该轨迹最终抓取 ${esc(other.target)}。 ${link}</div>`;
+    }
+  }
+  const threshold=margin==null?"仅供参考":`${graded?"强监督":"门槛"} ≥ ${fmt(margin,2)}`;
+  const future=futureMetrics(w);
+  const hasFuture=future.some(v=>v!=null);
+  $("gates").innerHTML=`<table><thead><tr><th>几何证据 (mm)</th><th>当前</th><th>${threshold}</th>${hasFuture?`<th>后续 ${esc(a.future_steps)} 步</th>`:""}</tr></thead><tbody>`+
+    w.metrics.map((v,i)=>{
+      const pass=v!=null&&margin!=null?v>=margin:null;
+      return `<tr><td>${names[i]}</td><td>${fmt(v,2)}</td><td class="${pass==null?"":pass?"pass":"fail"}">${pass==null?"—":pass?"通过":"不足"}</td>${hasFuture?`<td>${fmt(future[i],2)}</td>`:""}</tr>`;
+    }).join("")+"</tbody></table>";
+  $("trend").hidden=!weak&&!a.reason&&!a.local_reason;
+  const local=a.local_reason?`当前窗口的${reasons[a.local_reason]||a.local_reason}。`:"";
+  const turn=a.turn_m==null?"":`相较前一窗口，方向优势变化 ${fmt(1000*a.turn_m,2)} mm，门槛为 ${fmt(margin,2)} mm。`;
+  const progress=a.step_group_progress_m?`从当前窗口起，各段距离缩短量为 ${a.step_group_progress_m.map(v=>fmt(v*1000,2)).join("、")} mm。`:"";
+  const decision=weak?"持续接近且后续运动支持该目标，按弱监督保留。":a.reason?`趋势检查未通过，${reasons[a.reason]||a.reason}。`:"";
+  $("trend").textContent=local+turn+progress+decision+(hasFuture?"后续动作仅用于离线标注。":"");
+  const info=margin==null?"这些数值用于参考，本批数据使用历史标注规则。":"当前列由原始坐标复算。两项优势分别与其他物体中的最高余弦、最大距离缩短量比较。";
+  $("explain").textContent=(w.mismatch?"注意，几何复算与索引记录不一致。":"")+info;
+  $("objects").innerHTML=`<table><thead><tr><th>物体</th><th>方向余弦</th><th>起点距离</th><th>距离缩短</th></tr></thead><tbody>`+
+    w.objects.map((o,i)=>`<tr class="${o.name===w.target?"actual":""}"><td><span class="objectNo">${i+1}</span>${esc(o.name)}</td><td>${fmt(o.cos,3)}</td><td>${fmt(o.distance)}</td><td>${fmt(o.gain,2)}</td></tr>`).join("")+"</tbody></table>";
+}
+function renderMarks(){
+  setActive("choices","mark",marks[current.id]||"");
+  $("saved").textContent=`当前筛选已核查 ${count(filtered,w=>!!marks[w.id])} / ${filtered.length} 个窗口。`+
+    (persistent?"标记仅存本机浏览器，请导出 CSV 备份。":"浏览器存储不可用，关闭前请导出 CSV。");
+}
+function renderCurrent(){
+  stopPlayback();
+  current=filtered[position]||null;
+  $("count").textContent=`${current?position+1:0} / ${filtered.length}`;
+  $("prev").disabled=!current||position===0;
+  $("next").disabled=!current||position===filtered.length-1;
+  $("details").hidden=!current;
+  if(!current){
+    $("current").innerHTML='<p class="hint">没有匹配的窗口，请调整条件或重置。</p>';
+    return;
+  }
+  const w=current,e=episodes[w.episode];
+  $("current").innerHTML=`<div class="title"><h2>${esc(w.demo)}　<span class="num">t = ${w.start} → ${w.end}</span>　<span class="tag">${names[w.third]} · ${pct(w.start,w.first)}</span></h2>
+    <span class="sub">${esc(splitName[w.split]||w.split)}　初态 ${e.init} / 重复 ${e.repeat}　·　实际抓取 ${dot(w.target)}　·　起点距离 ${fmt(w.distance_mm/10)} cm</span></div>
+    <div class="rail big">${lane(episodesMap.get(w.episode),w)}</div>
+    <div class="sub">${w.first_close!=null?`首次闭爪在第 ${w.first_close} 步　·　`:""}首次稳定抓取在第 ${w.first} 步　·　窗口起点距抓取还有 ${w.first-w.start} 步　·　${graded?"实色为强监督，斜纹为弱监督，":""}灰色为跳过　·　可点击任意格切换</div>`;
+  $("prompt").innerHTML=`<strong>采集指令</strong>　${esc(e.prompt)}<br>实际抓取 ${esc(w.target)}　·　${esc(e.file)}　·　查询 ${esc(w.query)}`;
+  $("transport").hidden=data.endpoints;
+  $("slider").min=w.start;
+  $("slider").max=w.end;
+  showFrame(w.end);
+  evidence(w);
+  plot(w);
+  renderMarks();
+}
+function exportCSV(){
+  const list=$("review").hidden?scope:filtered;
+  const headers=["source","trajectory","init","repeat","split","task","query","start","end","first_pick","progress_ratio","third","target","distance_mm","label","selected","paired","reason","gain_mm","projected_margin_mm","relative_margin_mm","mismatch","review","window_id","collection_prompt"];
+  headers.push("strength","label_weight","first_close","before_last_attempt","retry_close","retry_target","local_reason","trend_reason","turn_mm","future_steps","future_gain_mm","future_projected_margin_mm","future_relative_margin_mm","shared_with");
+  const quote=value=>{
+    let s=String(value??"");
+    if(typeof value==="string" && /^\s*[=+@-]/.test(s)) s="'"+s;
+    return '"'+s.replace(/"/g,'""')+'"';
+  };
+  const lines=list.map(w=>{
+    const e=episodes[w.episode];
+    return [e.file,w.demo,e.init,e.repeat,w.split,e.task,w.query,w.start,w.end,w.first,w.start/w.first,names[w.third],w.target,w.distance_mm,w.label,w.selected,w.paired,w.reason,...w.metrics,w.mismatch,marks[w.id],w.id,e.prompt,
+      w.strength,w.weight,w.first_close,w.before_last,w.retry_close,w.retry_target,w.approach.local_reason,w.approach.reason,w.approach.turn_m==null?null:1000*w.approach.turn_m,w.approach.future_steps,...futureMetrics(w),w.shared_with].map(quote).join(",");
+  });
+  const file=new Blob(["\ufeff",headers.join(","),"\r\n",lines.join("\r\n")],{type:"text/csv;charset=utf-8"});
+  const link=document.createElement("a");
+  link.href=URL.createObjectURL(file);
+  link.download=data.name+"_review.csv";
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),5000);
+}
+$("export").onclick=exportCSV;
+$("export").title="导出当前筛选的窗口、证据和人工核查标记";
+$("overviewBtn").onclick=()=>changeTab(false);
+$("reviewBtn").onclick=()=>changeTab(true);
+for(const key of ["task","split","target","init"]) $(key).onchange=()=>{clearDetail();chooseScope();};
+for(const key of ["status","phase","demo","reason"]) $(key).onchange=applyFilters;
+$("reset").onclick=()=>{
+  for(const k of ["task","split","target","init"]) $(k).value="";
+  clearDetail();
+  chooseScope();
+};
+$("prev").onclick=()=>{if(position>0){position--;renderCurrent();}};
+$("next").onclick=()=>{if(position+1<filtered.length){position++;renderCurrent();}};
+document.addEventListener("keydown",e=>{
+  if($("review").hidden||e.ctrlKey||e.altKey||e.metaKey||["INPUT","SELECT"].includes(e.target.tagName)) return;
+  if(e.key==="ArrowLeft") $("prev").click();
+  if(e.key==="ArrowRight") $("next").click();
+});
+document.addEventListener("click",e=>{
+  const button=e.target.closest("button");
+  if(!button) return;
+  const d=button.dataset;
+  if(d.id!=null||d.phase!=null){
+    const wasOverview=!$("overview").hidden;
+    if(d.id!=null) openWindow(rows[+d.id]);
+    else {
+      clearDetail();
+      $("phase").value=d.phase;
+      $("status").value=d.all?"":d.cause!=null?"no":"label";
+      $("reason").value=d.cause||"";
+      current=null;
+      changeTab(true);
+    }
+    if(wasOverview) window.scrollTo(0,0);
+  }else if(d.group){
+    setActive("groupBy","group",d.group);
+    for(const id of ["cross","byStage","byClose"]) $(id).hidden=d.group!==id;
+  }else if(d.cam!=null){
+    camera=+d.cam;
+    setActive("camera","cam",camera);
+    showFrame(+$("slider").value);
+  }else if(d.plane){
+    plane=d.plane;
+    setActive("planes","plane",plane);
+    plot(current);
+  }else if(d.mark){
+    if(marks[current.id]===d.mark) delete marks[current.id];
+    else marks[current.id]=d.mark;
+    try {localStorage.setItem(storageKey,JSON.stringify(marks));}catch(err){persistent=false;}
+    if(!matchFilter(current)) applyFilters();
+    else renderMarks();
+  }
+});
+$("play").onclick=()=>{
+  if(timer!=null){stopPlayback();return;}
+  if(+$("slider").value===current.end) showFrame(current.start);
+  $("play").textContent="暂停";
+  timer=setInterval(()=>{
+    const step=+$("slider").value+1;
+    showFrame(step);
+    if(step>=current.end) stopPlayback();
+  },260);
+};
+$("slider").oninput=()=>{stopPlayback();showFrame(+$("slider").value);};
+$("last").onclick=()=>{stopPlayback();showFrame(current.end);};
+const firstLabeled=rows.find(w=>w.label);
+current=firstLabeled?episodesMap.get(firstLabeled.episode).filter(w=>w.label)
+  .sort((a,b)=>Math.abs(a.start/a.first-.5)-Math.abs(b.start/b.first-.5))[0]:rows[0];
+chooseScope();
+</script>
+</body></html>

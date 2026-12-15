@@ -54,7 +54,8 @@ p = Path(sys.argv[1])
 report = json.loads((p / "report.json").read_text(encoding="utf-8"))
 print("Training-supported objects", report["pairing"]["active_objects"])
 print("Selected phases", report["selected_phases"])
-print("Early links by split", report["target_selection"]["links_by_split"])
+if report.get("target_selection"):
+    print("Early links by split", report["target_selection"]["links_by_split"])
 for split in ("train", "validation"):
     n = report["pairing"]["split_counts"][split]["pairs"]
     print(split, "pairs", n)
