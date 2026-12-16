@@ -1,4 +1,4 @@
-"""Read-only viewer contracts using real temporary HDF5 files and PNGs."""
+"""Read-only viewer contracts using real temporary HDF5 files, PNGs and MP4s."""
 
 import contextlib
 import hashlib
@@ -40,7 +40,7 @@ def add_episode(data, name="demo_0", *, actions=2, observations=None,
         "pick_matches_prompt": match, "pick_valid": valid, "status": status,
         "end_reason": reason, "requested_object_id": "milk_1",
         "actual_picked_object_id": "milk_1" if match == 1 else "ketchup_1" if valid else "",
-        "task_id": 3, "init_state_id": 4, "repeat_id": 0,
+        "task_id": 3, "init_state_id": 4, "repeat_id": 0, "control_freq": 20,
     })
     group.create_dataset("actions", data=np.arange(stored_actions * 7).reshape(stored_actions, 7) + 10)
     state = np.repeat(np.arange(stored_state, dtype=float)[:, None], 8, axis=1)
@@ -89,6 +89,40 @@ class InspectPickDataTest(unittest.TestCase):
 
     def digest(self, path=None):
         return hashlib.sha256((path or self.path).read_bytes()).hexdigest()
+
+    def test_export_videos_uses_committed_main_frames_only_and_skips_existing(self):
+        import imageio.v2 as imageio
+
+        with self.create_file() as data:
+            add_episode(data, "demo_0", stored_images=4, size=32)
+            add_episode(data, "demo_1", status="collecting", reason="incomplete")
+            add_episode(data, "demo_2", valid=False, reason="no_pick_timeout", size=32)
+        before = self.digest()
+        directory = self.directory / "picks_videos"
+        self.inspect(demo="demo_0", export_videos=True)
+        video = directory / "demo_0.mp4"
+        self.assertEqual(list(directory.iterdir()), [video])
+        with imageio.get_reader(str(video)) as reader:
+            self.assertEqual(reader.get_meta_data()["fps"], 20)
+            frames = list(iter(reader))
+        self.assertEqual(len(frames), 3)
+        self.assertLess(np.abs(np.asarray(frames[0], dtype=float) - camera_frame(0, size=32)).mean(), 8)
+        video.write_bytes(b"already exported")
+        output = self.inspect(export_videos=True, list_limit=1)
+        self.assertIn("saved=1, existing=1, incomplete=1, failed=0", output)
+        self.assertEqual(video.read_bytes(), b"already exported")
+        self.assertTrue((directory / "demo_2.mp4").is_file())
+        self.assertFalse((directory / "demo_1.mp4").exists())
+        self.assertEqual(self.digest(), before)
+
+    def test_export_reports_missing_frames_and_preserves_source(self):
+        with self.create_file() as data:
+            add_episode(data, stored_images=1, observations=3)
+        before = self.digest()
+        with self.assertRaisesRegex(RuntimeError, "MP4 export failed for: demo_0"):
+            self.inspect(export_videos=True)
+        self.assertFalse((self.directory / "picks_videos/demo_0.mp4").exists())
+        self.assertEqual(self.digest(), before)
 
     def test_overview_recounts_outcomes_and_sorts_demo_numbers_naturally(self):
         with self.create_file() as data:

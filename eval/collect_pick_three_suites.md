@@ -12,6 +12,52 @@
 
 选题依据为 `rollouts/whole_experiment/pi05/` 下三个 `vision_language` 实验的 `metrics_summary.json`。每个任务历史上运行了 50 次，上表记录同一目的地的放置结果，未列出超时等未完成轨迹。新采集直接记录首次稳定抓取。这里是探索性子集，后续若训练使用了这些任务，另留未参与开发的任务或初态用于独立评测。
 
+## Ubuntu 曾卡死时，先单独试一小批
+
+以下流程可替代第 1–5 步。请先保护重要数据。此前出现过内核 Oops，用户态程序无法保证整机不会再次冻结。若已经遇到新的内核异常或桌面明显失去响应，请停止实验，避免反复强制重启。
+
+同步 `eval/collect_pick_data.py`、`eval/inspect_pick_data.py`、`eval/collect_pick_batch.sh` 和 `libero/libero/envs/env_wrapper.py`。在终端 A 启动一次普通 π0.5 服务。若原来已启动，先用 Ctrl+C 停掉旧服务，让新设置生效。
+
+```bash
+cd ~/data/new_python_project/CRL_Project/VLA-CF
+source openpi-cf/.venv/bin/activate
+XLA_PYTHON_CLIENT_PREALLOCATE=false bash pick_scorer/object04_no_state.sh policy
+```
+
+这会让 [JAX 按需分配显存](https://docs.jax.dev/en/latest/gpu_memory_allocation.html)，有助于和桌面、渲染共享显卡。显存仍可能耗尽。保持此服务运行，串行执行采集命令。
+
+终端 B 每次手动启动一个小批次。先试 OOD 的 task_id 4、初态 10–14，每个初态两次。按原来每任务 40 条的顺序，这个范围覆盖第 68 条附近的初态。随机策略不保证复现同一条轨迹。
+
+```bash
+cd ~/data/new_python_project/CRL_Project/VLA-CF
+source libero-cf-3820/bin/activate
+bash eval/collect_pick_batch.sh ood 4 10
+```
+
+脚本降低采集进程 CPU 调度优先级、限制常用数值库线程并启用 `--args.low_load`。每批采集成功、仿真进程退出后，脚本自动从 HDF5 逐条导出主视角 MP4，再结束本批。视频位于同级的 `task_4_init_10_videos/`，采集与导出共用 `task_4_init_10.log`。HDF5 保留双视角、原始动作和标注依据。
+
+```bash
+DATA=datasets/libero_cf_pick/multi_pick_low_load
+python eval/inspect_pick_data.py --args.hdf5_path "$DATA/ood/task_4_init_10.hdf5"
+```
+
+应看到 `run_status: complete` 和 10 条轨迹。后续用 `bash eval/collect_pick_batch.sh 套件 任务ID 首个初态ID`，套件用 `object`、`ood` 或 `spatial`，首个初态分别用 0、5、10、15。已有完整批次跳过。同名 HDF5 受保护，若需要重采某批，可为该次命令指定新的 `PICK_BATCH_DIR`。不要把旧的中断文件或重叠批次重复计入训练。
+
+之前完整采集的文件可以继续使用。缺视频时只需[离线补导](collect_pick_data.md#可选的主视角核查视频)。如硬重启后原 OOD 文件仍显示 `run_status: collecting`，保留原件，先核验和恢复已完成的轨迹。成功导出 MP4 只能说明对应画面可读，无法验证全部训练字段。
+
+以下示例只适用于全部采用分片采集的情况。在终端 B 一次性划分所有初态并构建偏好。先确认 12 片均已完整结束。如某片改过路径，请在列表中替换对应路径。
+
+```bash
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+parts=("$DATA"/ood/task_{0,4,12}_init_{0,5,10,15}.hdf5)
+python eval/build_pick_preferences.py \
+  --args.hdf5_path "${parts[0]}" --args.additional_hdf5_paths "${parts[@]:1}" \
+  --args.directional.version v2 --args.output_dir "$DATA/ood_v2"
+python eval/visualize_pick_windows.py --preferences-dir "$DATA/ood_v2"
+```
+
+分片的 `demo_0` 等编号可以重复，由偏好构建器用文件来源区分。下方第 6 步只适用于每套件单个文件的旧流程。
+
 ## 1. 终端 A 启动策略
 
 如果已有普通 π0.5 LIBERO 服务运行在 8000 端口，可直接到第 2 步。下面假设 openpi 环境位于 `openpi-cf/.venv`。如果你已经激活平时运行 π0.5 的环境，跳过 `source`。虽然启动入口文件名含 Object04，`policy` 子命令只启动通用的 `pi05_libero` 服务。

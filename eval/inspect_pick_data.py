@@ -2,6 +2,7 @@
 
 python eval/inspect_pick_data.py --args.hdf5_path datasets/picks.hdf5
 python eval/inspect_pick_data.py --args.hdf5_path datasets/picks.hdf5 --args.demo demo_0 --args.preview
+python eval/inspect_pick_data.py --args.hdf5_path datasets/picks.hdf5 --args.export_videos
 """
 
 from collections import Counter
@@ -18,7 +19,7 @@ import numpy as np
 class Args:
     hdf5_path: Path
 
-    # Select demo_0, demo_1, ...; omit to show only the file overview.
+    # Select demo_0, demo_1, ...; omit for an overview or batch video export.
     demo: Optional[str] = None
 
     # Observation index; negative indices count from the available committed end.
@@ -34,11 +35,14 @@ class Args:
     # Set to 1 to export only the selected frame.
     preview_frames: int = 6
 
-    # Defaults to <hdf5_stem>_preview/ next to the HDF5 file.
+    # Defaults to <hdf5_stem>_preview/ for PNGs and <hdf5_stem>_videos/ for MP4s.
     output_dir: Optional[Path] = None
 
     # Limit overview table rows; 0 prints every trajectory.
     list_limit: int = 50
+
+    # Export missing main-camera MP4s for complete episodes, optionally only --args.demo.
+    export_videos: bool = False
 
 
 def _plain(value):
@@ -266,6 +270,32 @@ def _save_preview(group, path, indices):
     print("\nPreview: {} (observations {})".format(path.resolve(), indices))
 
 
+def _export_videos(data, names, video_dir):
+    if __package__:
+        from .collect_pick_data import _save_episode_video
+    else:
+        from collect_pick_data import _save_episode_video
+
+    saved = existing = skipped = 0
+    failed = []
+    for name in names:
+        group = data[name]
+        if _plain(group.attrs.get("status")) != "complete":
+            skipped += 1
+            continue
+        target = video_dir / (name + ".mp4")
+        if target.is_file() and target.stat().st_size > 0:
+            existing += 1
+        elif _save_episode_video(group, video_dir):
+            saved += 1
+        else:
+            failed.append(name)
+    print("Videos: saved={}, existing={}, incomplete={}, failed={} in {}".format(
+        saved, existing, skipped, len(failed), video_dir.resolve()))
+    if failed:
+        raise RuntimeError("MP4 export failed for: {}".format(", ".join(failed)))
+
+
 def inspect_pick_data(args: Args) -> None:
     if args.window_length < 1 or args.preview_frames < 1 or args.list_limit < 0:
         raise ValueError("window_length/preview_frames must be positive and list_limit nonnegative")
@@ -278,10 +308,13 @@ def inspect_pick_data(args: Args) -> None:
             raise ValueError("Expected a /data group from collect_pick_data.py")
         names = sorted((name for name in handle["data"] if isinstance(handle["data"][name], h5py.Group)), key=_natural_key)
         _print_overview(handle, names, args.list_limit)
+        if args.demo is not None and args.demo not in names:
+            raise ValueError("Unknown trajectory {!r}; choose a demo name from the overview".format(args.demo))
+        if args.export_videos:
+            video_dir = Path(args.output_dir) if args.output_dir is not None else path.with_name(path.stem + "_videos")
+            _export_videos(handle["data"], [args.demo] if args.demo is not None else names, video_dir)
         if args.demo is None:
             return
-        if args.demo not in names:
-            raise ValueError("Unknown trajectory {!r}; choose a demo name from the overview".format(args.demo))
         group = handle["data"][args.demo]
         print("\n{} attributes (long values truncated):".format(group.name))
         for key in sorted(group.attrs):

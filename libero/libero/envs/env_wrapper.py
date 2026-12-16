@@ -88,17 +88,15 @@ class ControlEnv:
         return self.env.step(action)
 
     def reset(self):
-        success = False
-        while not success:
+        # Only placement sampling failures are retryable. A continue in
+        # finally would also swallow renderer failures and KeyboardInterrupt.
+        max_attempts = 10
+        for attempt in range(max_attempts):
             try:
-                ret = self.env.reset()
-                success = True
+                return self.env.reset()
             except RandomizationError:
-                pass
-            finally:
-                continue
-
-        return ret
+                if attempt + 1 == max_attempts:
+                    raise
 
     def get_init_state(self):
         return self.env.sim.get_state().flatten()

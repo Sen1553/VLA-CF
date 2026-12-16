@@ -6,6 +6,7 @@ No LIBERO, robosuite, renderer, or model-server imports are required.
 from contextlib import ExitStack
 import dataclasses
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -19,6 +20,38 @@ import numpy as np
 
 import eval as eval_package
 from eval import collect_pick_data as collector
+
+
+class ControlEnvResetTest(unittest.TestCase):
+    def test_only_randomization_errors_are_retried_and_attempts_are_bounded(self):
+        class RandomizationError(Exception):
+            pass
+
+        # Load the real wrapper without starting a renderer or importing MuJoCo.
+        modules = {}
+        for name in ("robosuite", "robosuite.utils", "robosuite.utils.errors", "matplotlib",
+                     "matplotlib.cm", "libero", "libero.libero", "libero.libero.envs",
+                     "libero.libero.envs.bddl_utils"):
+            modules[name] = ModuleType(name)
+            parent, _, child = name.rpartition(".")
+            if parent:
+                setattr(modules[parent], child, modules[name])
+        modules["robosuite.utils.errors"].RandomizationError = RandomizationError
+        path = Path(__file__).resolve().parents[1] / "libero/libero/envs/env_wrapper.py"
+        spec = importlib.util.spec_from_file_location("test_wrapper", path)
+        wrapper = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, modules):
+            spec.loader.exec_module(wrapper)
+        reset = Mock(side_effect=[RandomizationError(), "ok"])
+        control = SimpleNamespace(env=SimpleNamespace(reset=reset))
+        self.assertEqual(wrapper.ControlEnv.reset(control), "ok")
+        for exc, attempts in ((RandomizationError, 10), (RuntimeError, 1), (KeyboardInterrupt, 1)):
+            reset.reset_mock()
+            # A final success makes a regression fail promptly instead of hanging the test.
+            reset.side_effect = [exc()] * attempts + ["unexpected success"]
+            with self.assertRaises(exc):
+                wrapper.ControlEnv.reset(control)
+            self.assertEqual(reset.call_count, attempts)
 
 
 class EntryEnv:
@@ -199,6 +232,60 @@ class CollectEntrypointTest(unittest.TestCase):
             resize_size=2, render_size=2, replan_steps=2, output_path=self.path,
             host="fake-server", port=8123, seed=31,
             expected_modality="vision_language", expected_policy_mode="normal")
+
+    def test_low_load_linux_checks_ignore_driver_flags_but_stop_on_oops_or_low_ram(self):
+        taint = self.root / "sys/kernel/tainted"
+        taint.parent.mkdir(parents=True)
+        taint.write_text(str(1 | 4096 | 8192))
+        info = self.root / "meminfo"
+        info.write_text("MemTotal: 131072000 kB\nMemAvailable: 8388608 kB\n")
+        with patch.object(sys, "platform", "linux"):
+            collector._check_linux_host(self.root)
+            taint.write_text(str(1 | 128))
+            with self.assertRaisesRegex(RuntimeError, "Oops"):
+                collector._check_linux_host(self.root)
+            taint.write_text("0")
+            info.write_text("MemTotal: 131072000 kB\nMemAvailable: 8388607 kB\n")
+            with self.assertRaisesRegex(RuntimeError, "Low system memory"):
+                collector._check_linux_host(self.root)
+
+    def test_low_load_preflight_before_connecting_or_creating_output(self):
+        with patch.object(collector, "_check_linux_host", side_effect=RuntimeError("unhealthy")):
+            with self.assertRaisesRegex(RuntimeError, "unhealthy"):
+                self.harness.run(dataclasses.replace(self.args, low_load=True))
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.harness.clients)
+
+    def test_low_load_pauses_per_query_without_extra_steps(self):
+        with patch.object(collector, "_check_linux_host"), patch.object(collector.time, "sleep") as sleep:
+            self.harness.run(dataclasses.replace(self.args, low_load=True))
+        self.assertEqual(sleep.call_count, 4)
+        self.assertEqual(len(self.harness.clients[0].queries), 4)
+        with h5py.File(self.path, "r") as handle:
+            self.assertEqual(handle.attrs["run_status"], "complete")
+            for group in handle["data"].values():
+                self.assertEqual(group.attrs["num_samples"], 2)
+                self.assertEqual(group.attrs["end_reason"], "pick_complete")
+                np.testing.assert_array_equal(group["states"][:, 2], [1, 2, 3])
+
+    def test_low_load_stops_between_queries_and_commits_prefix(self):
+        def check():
+            if self.harness.clients and self.harness.clients[0].queries:
+                raise RuntimeError("low memory")
+
+        args = dataclasses.replace(self.args, low_load=True, replan_steps=1)
+        with patch.object(collector, "_check_linux_host", side_effect=check), patch.object(collector.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "low memory"):
+                self.harness.run(args)
+        self.assertTrue(self.harness.environments[0].closed)
+        self.assertEqual(len(self.harness.clients[0].queries), 1)
+        with h5py.File(self.path, "r") as handle:
+            self.assertEqual(handle.attrs["run_status"], "interrupted_or_error")
+            self.assertEqual(len(handle["data"]), 1)
+            group = handle["data/demo_0"]
+            self.assertEqual(group.attrs["end_reason"], "error")
+            self.assertEqual(group["actions"].shape, (1, 7))
+            self.assertEqual(group["image"].shape[0], 2)
 
     def test_paired_guidance_noise_matches_across_prompts_and_distinguishes_repeats(self):
         prompts = {"milk_1": "pick up the milk", "ketchup_1": "pick up the ketchup"}

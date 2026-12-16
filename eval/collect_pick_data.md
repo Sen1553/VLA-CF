@@ -20,6 +20,14 @@ python eval/collect_pick_data.py --args.task_ids 3 8 --args.init_state_ids 0 1 2
 
 输出文件不能已存在，以免覆盖数据。不指定 `output_path` 时，自动写入 `datasets/libero_cf_pick/<model_name>/<suite>-<UTC时间>.hdf5`。
 
+### 可选的低负载采集
+
+有过整机卡死时，参考[单批采集命令](collect_pick_three_suites.md#ubuntu-曾卡死时先单独试一小批)。单独调用 Python 也可加 `--args.low_load`。此选项会在每次策略查询前等 250 毫秒，并在轨迹抛出异常时停止整批。仿真时间、每次查询实际执行的步数、首次抓取判据和 HDF5 字段保持原样。仅加此选项不会自动分片或更改视频选项。
+
+Linux 上在采集启动、任务启动、轨迹重置和策略查询前还会读取 [内核异常标记](https://docs.kernel.org/admin-guide/tainted-kernels.html) 与 [MemAvailable](https://docs.kernel.org/filesystems/proc.html)。本次启动已记录 Oops/BUG（bit 7）或可用主存低于预留量（总内存的 10%，上限 8 GiB）时主动停止。预留量是保守的运行设置。检查不覆盖显存，也无法在内核或底层驱动已阻塞时强制恢复。
+
+共享的 `ControlEnv.reset()` 仅对随机摆放失败重试，最多尝试 10 次。其他异常和 Ctrl+C 直接传给调用方。此修复也适用于常规模式。
+
 ### 可选的主视角核查视频
 
 添加 **`--args.save_video`**，每条轨迹另外导出一个主视角 MP4；默认关闭。视频放在 HDF5 旁边的 `<文件名去扩展名>_videos/` 文件夹中，例如：
@@ -39,7 +47,17 @@ datasets/libero_cf_pick/
 
 视频名称对应 HDF5 的 `data/demo_N`。内容取自已保存的主相机 `image`，包括初始帧和最终帧，帧率使用环境 `control_freq`（默认 20 FPS）。MP4 独立保存在文件夹中；HDF5 原有的两路训练图像继续保留。
 
-有观测帧的超时、错误轨迹也会导出已保存的部分，便于核查；没有记录到图像的轨迹跳过。视频导出失败会记录日志，采集数据和 pick 标注不受影响。使用仓库已有的 `imageio`、`imageio-ffmpeg` 依赖。
+**补导旧数据的 MP4**。待采集进程退出，在 LIBERO 采集环境中运行以下命令。无需启动 π0.5 或仿真。低负载分批脚本已在每批成功后自动执行此步骤。
+
+```bash
+python eval/inspect_pick_data.py \
+  --args.hdf5_path datasets/libero_cf_pick/multi_pick_01/spatial.hdf5 \
+  --args.export_videos
+```
+
+离线导出以只读方式打开 HDF5，逐条处理 `status=complete` 的轨迹，包含正常结束的超时。可加 `--args.demo demo_0` 只导出一条。已有非空同名 MP4 会跳过，不校验其内容。如需重新导出到其他目录，添加 `--args.output_dir 新目录`。遇到缺帧或编码错误，程序会在结尾列出失败项，排除问题后可重复执行。视频导出不会修改 HDF5 的状态或训练索引。
+
+在采集时直接使用 `--args.save_video` 还会导出发生错误前已记录的画面，跳过零帧轨迹。视频导出失败会记录日志，采集数据和 pick 标注不受影响。两种方法都使用仓库已有的 `imageio`、`imageio-ffmpeg` 依赖。
 
 如确需改变**采集指令**，必须同时显式指定其目标物体，且一次只选择一个任务。例如在 Object04 的原场景采 BBQ：
 

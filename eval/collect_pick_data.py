@@ -15,6 +15,8 @@ import hashlib
 import json
 import logging
 from pathlib import Path
+import sys
+import time
 from typing import Literal, Optional, Tuple
 import uuid
 
@@ -82,6 +84,29 @@ class Args:
 
     stop_on_error: bool = False
 
+    # Pause before each policy query, check Linux host health and stop on errors.
+    low_load: bool = False
+
+
+def _check_linux_host(proc=Path("/proc")):
+    """Best-effort early stop while the kernel can still schedule the collector."""
+    if not sys.platform.startswith("linux"):
+        return
+    # Linux TAINT_DIE (bit 7) indicates a kernel Oops/BUG. A proprietary
+    # display driver can set other taint bits on a perfectly usable machine.
+    taint = int((proc / "sys/kernel/tainted").read_text())
+    if taint & (1 << 7):
+        raise RuntimeError("Kernel Oops/BUG reported since boot (taint bit 7). Stopping collection.")
+    memory = {}
+    for line in (proc / "meminfo").read_text().splitlines():
+        key, _, value = line.partition(":")
+        if key in ("MemTotal", "MemAvailable"):
+            memory[key] = int(value.split()[0])  # kB in /proc/meminfo
+    reserve = min(8 * 1024**2, memory["MemTotal"] // 10)
+    if memory["MemAvailable"] < reserve:
+        raise RuntimeError("Low system memory: MemAvailable={} KiB, reserve={} KiB. Stopping collection."
+                           .format(memory["MemAvailable"], reserve))
+
 
 def _json(value):
     def default(item):
@@ -138,14 +163,14 @@ def _controller_config_json(robot):
     return _json({key: value for key, value in robot.controller_config.items() if key != "sim"})
 
 
-def _save_episode_video(group, video_dir):
+def _save_episode_video(group, video_dir) -> bool:
     """Export committed main-camera frames without changing trajectory labels."""
     temporary_path = None
     try:
         n_frames = int(group.attrs.get("num_observations", 0))
-        if not n_frames or "image" not in group:
+        if n_frames <= 0 or "image" not in group:
             logging.info("Skipping video for %s: no recorded observations", group.name)
-            return
+            return False
         import imageio.v2 as imageio
 
         video_dir = Path(video_dir)
@@ -159,18 +184,26 @@ def _save_episode_video(group, video_dir):
         fps = float(group.attrs["control_freq"])
         if not np.isfinite(fps) or fps <= 0:
             raise ValueError("Video requires a finite positive control_freq")
-        with imageio.get_writer(str(temporary_path), format="FFMPEG", mode="I",
-                                fps=fps, codec="libx264", macro_block_size=2) as video:
+        frames = group["image"]
+        if len(frames) < n_frames:
+            raise ValueError("Missing committed main-camera frames for {}".format(group.name))
+        with imageio.get_writer(str(temporary_path), format="FFMPEG", mode="I", fps=fps,
+                                codec="libx264", macro_block_size=2, output_params=["-threads", "1"]) as video:
             for frame_id in range(n_frames):
                 # Images already have the correct orientation. Stream from disk
                 # so video export does not duplicate the whole episode in RAM.
-                video.append_data(group["image"][frame_id])
+                video.append_data(frames[frame_id])
+        if not temporary_path.stat().st_size:
+            raise RuntimeError("Encoder produced an empty MP4")
         temporary_path.replace(video_path)
+        temporary_path = None
         logging.info("Saved main-camera video: %s (%d frames)", video_path, n_frames)
+        return True
     except Exception:
         # Video is for inspection; encoding problems must not discard training
         # data, change pick outcomes, or mask an existing rollout exception.
         logging.exception("Failed to export main-camera video for %s", group.name)
+        return False
     finally:
         if temporary_path is not None:
             try:
@@ -510,6 +543,8 @@ def collect_episode(env, client, initial_state, writer, args, reader_factory, *,
     """Run one natural rollout; preserve failures separately from valid picks."""
     group = writer.group
     try:
+        if args.low_load:
+            _check_linux_host()
         client.reset()
         env.reset()
         obs = env.set_init_state(initial_state)
@@ -533,6 +568,10 @@ def collect_episode(env, client, initial_state, writer, args, reader_factory, *,
         pending_pick = None
         for step in range(args.max_steps):
             if chunk is None or query_step >= query_limit:
+                if args.low_load:
+                    # Yield wall time without stepping MuJoCo or inserting no-ops.
+                    time.sleep(0.25)
+                    _check_linux_host()
                 element = {"observation/image": snapshot["image"],
                            "observation/wrist_image": snapshot["wrist_image"],
                            "observation/state": snapshot["state"],
@@ -590,13 +629,17 @@ def collect_episode(env, client, initial_state, writer, args, reader_factory, *,
     except Exception as exc:
         writer.finish("error", error="{}: {}".format(type(exc).__name__, exc))
         logging.exception("Collection failed for %s", group.name)
-        if args.stop_on_error:
+        if args.stop_on_error or args.low_load:
             raise
         return "error"
 
 
 def collect_pick_data(args: Args) -> None:
     _validate_args(args)
+    if args.low_load:
+        _check_linux_host()
+        logging.info("Low-load collection: 250 ms pause per policy query, stop on error, Linux checks=%s",
+                     sys.platform.startswith("linux"))
     # Reuse main_cf's server validation and proprio conversion, without changing
     # its evaluator or enabling its placement-based termination conditions.
     if __package__:
@@ -668,6 +711,8 @@ def collect_pick_data(args: Args) -> None:
         data = handle.create_group("data")
         try:
             for task_id, task, task_key, spec, states, init_ids, prompt, requested in jobs:
+                if args.low_load:
+                    _check_linux_host()
                 bddl_path = Path(main.get_libero_path("bddl_files")) / task_key
                 bddl_text = bddl_path.read_text(encoding="utf-8")
                 # No segmentation is needed. The two RGB cameras match main_cf.
@@ -679,6 +724,9 @@ def collect_pick_data(args: Args) -> None:
                         initial_state = np.asarray(states[init_id], dtype=np.float64)
                         state_hash = hashlib.sha256(initial_state.astype("<f8").tobytes()).hexdigest()
                         for repeat_id in range(args.repeats_per_init):
+                            if args.low_load:
+                                logging.info("Starting demo_%d task=%d init=%d repeat=%d",
+                                             len(data), task_id, init_id, repeat_id)
                             # Keep the environment seed fixed for repeats of an
                             # init state; server-side sampling noise is independent.
                             env.seed(args.seed)
