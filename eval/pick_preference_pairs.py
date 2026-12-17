@@ -160,12 +160,45 @@ def _query_rank(row, usage):
     return rank
 
 
-def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives=2, seed=7, *, motions=None):
+def _vlm_prompts(rows, catalogs, active):
+    """Restrict each window to the explicit, training-supported comparisons it won."""
+    prompts = {}
+    owners = {}
+    for row in rows:
+        key = row["window_id"]
+        scene = row["pool_scene"]
+        target = row["window_target_object"]
+        if owners.setdefault(scene, row["scene_id"]) != row["scene_id"]:
+            raise ValueError("{}: scene variant belongs to multiple scenes".format(key))
+        if row["phase"] != "directed_motion":
+            raise ValueError("{}: VLM comparisons require directed_motion".format(key))
+        _identifier(row.get("vlm_stage"), "vlm_stage")
+        _integer(row.get("window_start"), "window_start", 0)
+        rivals = row.get("vlm_opponents")
+        if not isinstance(rivals, list) or not rivals:
+            raise ValueError("{}: vlm_opponents must be a nonempty list".format(key))
+        for rival in rivals:
+            _identifier(rival, "vlm_opponents entry")
+        if target in rivals or len(set(rivals)) != len(rivals):
+            raise ValueError("{}: vlm_opponents must be distinct and exclude the winner".format(key))
+        if not {target, *rivals}.issubset(catalogs.get(scene, {})):
+            raise ValueError("{}: VLM comparison object missing from scene catalog".format(key))
+        eligible = set(rivals).intersection(active[scene])
+        if eligible and target in active[scene]:
+            prompts[key] = sorted(eligible | {target})
+    return prompts
+
+
+def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives=2, seed=7, *,
+                motions=None, vlm=False):
     """Return match rows, bounded preference rows and a JSON-serializable report.
 
     Only training trajectories establish active classes. Catalog membership alone
     does not provide positive coverage. Each active window produces one positive
     and active-class negatives. Early windows use only evidence-backed opponents.
+    With vlm=True, each window explicitly lists the comparisons it won. Two
+    windows can be compared only for opposite judgments of the same alternatives
+    within the same stage.
     """
     _integer(seed, "seed")
     _integer(min_train_trajectories, "min_train_trajectories", 1)
@@ -192,9 +225,13 @@ def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives
                       if len(train_trajectories[scene][target]) >= min_train_trajectories)
         for scene in scenes
     }
-    supported = [row for row in rows if row["window_target_object"] in active[row["pool_scene"]]]
+    if vlm:
+        opponents = _vlm_prompts(rows, catalogs, active)
+        supported = [row for row in rows if row["window_id"] in opponents]
+    else:
+        opponents = {}
+        supported = [row for row in rows if row["window_target_object"] in active[row["pool_scene"]]]
     by_id = {row["window_id"]: row for row in supported}
-    opponents = {}
     for row in supported:
         if row["phase"] != "target_selection":
             continue
@@ -239,28 +276,37 @@ def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives
             "positive_window_id": positive["window_id"], "negative_window_id": negative["window_id"],
         })
 
+    def pool_key(row, opponent):
+        context = (row["pool_scene"], row["split"], row["phase"])
+        return context + (row["vlm_stage"], opponent) if vlm else context
+
     pools = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     for row in supported:
         own_target = row["window_target_object"]
+        trajectory = (row["source_id"], row["trajectory_id"])
         for target in prompts(row):
             if target != own_target:
                 add_pair("instruction_swap", row, row, own_target, target)
-        context = (row["pool_scene"], row["split"], row["phase"])
-        pools[context][own_target][(row["source_id"], row["trajectory_id"])].append(row)
+                if vlm:
+                    # Index B>A under A so an A>B window cannot draw B>C here.
+                    pools[pool_key(row, target)][own_target][trajectory].append(row)
+        if not vlm:
+            pools[pool_key(row, None)][own_target][trajectory].append(row)
 
     usage = Counter()
     for row in supported:
         if max_cross_negatives == 0:
             break
-        context = (row["pool_scene"], row["split"], row["phase"])
         trajectory = (row["source_id"], row["trajectory_id"])
         own_target = row["window_target_object"]
+        context = pool_key(row, own_target)
         if row["phase"] == "target_selection":
             for link in row["selection_links"][:max_cross_negatives]:
                 add_pair("cross_trajectory", row, by_id[link["window_id"]], own_target, own_target)
             continue
         targets = sorted(target for target, pool in pools[context].items()
-                         if target != own_target and any(key != trajectory for key in pool))
+                         if target != own_target and (not vlm or target in prompts(row))
+                         and any(key != trajectory for key in pool))
         _rng(seed, "targets", row["window_id"]).shuffle(targets)
         rank = _similarity_rank(row, motions, usage) if motions is not None else None
         if row["phase"] == "directed_motion":
@@ -284,6 +330,9 @@ def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives
             target_queue.append(target)
             sampled += 1
 
+    if vlm:
+        vlm_counts = Counter((by_id[p["positive_window_id"]]["pool_scene"], p["split"], p["pair_type"])
+                             for p in pairs)
     by_scene = {}
     warnings = []
     for scene in scenes:
@@ -291,7 +340,7 @@ def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives
         observed = {row["window_target_object"] for row in scene_rows}
         report_targets = sorted(observed | set(catalogs.get(scene, {})))
         unsupported = Counter(row["window_target_object"] for row in scene_rows
-                              if row["window_target_object"] not in active[scene])
+                              if row["window_id"] not in by_id)
         split_counts = {}
         for split in SPLITS:
             split_rows = [row for row in scene_rows if row["split"] == split]
@@ -302,22 +351,31 @@ def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives
                 target = row["window_target_object"]
                 trajectory_sets[target].add((row["source_id"], row["trajectory_id"]))
                 initial_state_sets[target].add(row["split_group_id"])
-            eligible = sum(row["window_target_object"] in active[scene] for row in split_rows)
+            eligible = [row for row in split_rows if row["window_id"] in by_id]
             observed_targets = sorted({row["window_target_object"] for row in split_rows})
-            supported_targets = sorted(set(observed_targets) & set(active[scene]))
+            supported_targets = sorted({row["window_target_object"] for row in eligible})
             split_counts[split] = {
-                "input_windows": len(split_rows), "supported_windows": eligible,
+                "input_windows": len(split_rows), "supported_windows": len(eligible),
                 "observed_objects": observed_targets, "supported_objects": supported_targets,
                 "trajectory_counts_by_target": {target: len(trajectory_sets[target]) for target in report_targets},
                 "initial_state_counts_by_target": {target: len(initial_state_sets[target]) for target in report_targets},
             }
+            if vlm:
+                split_counts[split].update(
+                    instruction_swap_pairs=vlm_counts[scene, split, "instruction_swap"],
+                    cross_trajectory_pairs=vlm_counts[scene, split, "cross_trajectory"])
             if not split_rows:
                 warnings.append("{}: {} has no labeled windows".format(scene, split))
+            elif not eligible and vlm:
+                warnings.append("{}: {} has no VLM comparisons between active classes".format(scene, split))
             elif not eligible:
                 warnings.append("{}: {} has no active-class windows".format(scene, split))
             elif len(supported_targets) < 2 and len(active[scene]) >= 2:
                 warnings.append("{}: {} covers only one active target; no between-target action pairs".format(
                     scene, split))
+            elif vlm and max_cross_negatives and not split_counts[split]["cross_trajectory_pairs"]:
+                warnings.append("{}: {} has no reciprocal VLM comparisons across trajectories "
+                                "at the same stage".format(scene, split))
         by_scene[scene] = {
             "catalog_objects": sorted(catalogs.get(scene, {})), "active_objects": active[scene],
             "train_trajectory_counts": {target: len(train_trajectories[scene][target])
@@ -329,7 +387,10 @@ def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives
         if len(active[scene]) < 2:
             warnings.append("{}: only {} active class(es); no target-contrast preference pairs".format(
                 scene, len(active[scene])))
-        if unsupported:
+        if unsupported and vlm:
+            warnings.append("{}: {} windows excluded without an active winner and opponent".format(
+                scene, sum(unsupported.values())))
+        elif unsupported:
             warnings.append("{}: {} windows excluded because their target is not active".format(
                 scene, sum(unsupported.values())))
     if not rows:
@@ -357,4 +418,6 @@ def build_pairs(windows, catalogs, min_train_trajectories=2, max_cross_negatives
                        "max_cross_negatives": max_cross_negatives, "seed": seed},
         "warnings": warnings,
     }
+    if vlm:
+        report["parameters"]["vlm"] = True
     return matches, pairs, report

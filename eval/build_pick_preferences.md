@@ -1,5 +1,7 @@
 # 离线构造 pick 偏好数据
 
+如果已经有 V2 索引，可用 [VLM 双指令偏好标注](build_vlm_preferences.md)重新检查接近阶段的窗口。该入口独立运行，原有几何标注流程保持不变。
+
 入口是 `eval/build_pick_preferences.py`。它读取 `collect_pick_data.py` 生成的 HDF5，自动完成初态分组划分、窗口筛选、目标弱标注和偏好配对。不需要加载 π0.5、启动模型服务或运行仿真，也不会修改原 HDF5。
 
 ## 运行

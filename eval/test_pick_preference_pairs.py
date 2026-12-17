@@ -251,5 +251,90 @@ class PreferencePairsTest(unittest.TestCase):
             build_pairs(self.rows, {"scene": {"a": "pick this object", "b": "pick this object"}})
 
 
+class VlmPairTests(unittest.TestCase):
+    catalogs = {"scene": catalog("a", "b", "c")}
+
+    @staticmethod
+    def row(key, target, rivals, stage="approach_1", **extra):
+        return window(key, target, phase="directed_motion", window_start=20,
+                      vlm_opponents=rivals, vlm_stage=stage, **extra)
+
+    def test_only_explicit_rivals_and_reciprocal_cross_comparisons(self):
+        rows = [self.row("w1", "a", ["b"]),
+                self.row("w2", "b", ["a", "c"]),
+                self.row("w3", "b", ["c"]),
+                self.row("w4", "c", ["a"])]
+        original = copy.deepcopy(rows)
+        options = dict(vlm=True, min_train_trajectories=1)
+        matches, pairs, report = build_pairs(rows, self.catalogs, **options)
+        self.assertEqual(rows, original)
+        for row in rows:
+            row["vlm_opponents"].reverse()
+        self.assertEqual((matches, pairs, report), build_pairs(reversed(rows), self.catalogs, **options))
+        lookup = {m["match_id"]: m for m in matches}
+        expected = {(r["window_id"], obj) for r in rows for obj in r["vlm_opponents"]}
+        self.assertEqual(len(matches), len(rows) + len(expected))
+        self.assertEqual({(m["window_id"], m["scoring_object_id"]) for m in matches
+                          if m["match_label"] == 0}, expected)
+        swaps = {(p["positive_window_id"], lookup[p["negative_match_id"]]["scoring_object_id"])
+                 for p in pairs if p["pair_type"] == "instruction_swap"}
+        self.assertEqual(swaps, expected)
+        cross = [(p["positive_window_id"], p["negative_window_id"])
+                 for p in pairs if p["pair_type"] == "cross_trajectory"]
+        self.assertEqual(cross, [("w1", "w2"), ("w2", "w1")])
+        self.assertEqual(report["counts"]["cross_trajectory_pairs"], 2)
+        self.assertEqual(report["counts"]["instruction_swap_pairs"], 5)
+
+    def test_no_cross_stage_split_variant_or_trajectory_leakage(self):
+        rows = [self.row("a", "a", ["b"], split_group_id="scene/g", trajectory_id="shared"),
+                self.row("b", "b", ["a"], split_group_id="scene/g", trajectory_id="shared"),
+                self.row("retry", "b", ["a"], stage="retry_0"),
+                self.row("later", "b", ["a"], stage="approach_2"),
+                self.row("val", "b", ["a"], split="validation"),
+                self.row("variant_a", "a", ["b"], scene_variant_id="other", stage="retry_1"),
+                self.row("variant_b", "b", ["a"], scene_variant_id="other")]
+        _, pairs, report = build_pairs(rows, dict(self.catalogs, other=catalog("a", "b")),
+                                       min_train_trajectories=1, vlm=True)
+        self.assertEqual(len(pairs), len(rows))
+        self.assertEqual({p["pair_type"] for p in pairs}, {"instruction_swap"})
+        self.assertEqual(report["split_counts"]["validation"]["instruction_swap_pairs"], 1)
+        counts = report["scenes"]["scene"]["split_counts"]["train"]
+        self.assertEqual((counts["instruction_swap_pairs"], counts["cross_trajectory_pairs"]), (4, 0))
+        self.assertTrue(any("no reciprocal VLM" in message for message in report["warnings"]))
+
+    def test_inactive_opponents_do_not_create_even_a_positive_match(self):
+        rows = [self.row("a0", "a", ["b", "c"]), self.row("a1", "a", ["b"]),
+                self.row("b0", "b", ["a"]), self.row("b1", "b", ["a"]),
+                self.row("c0", "c", ["a"]), self.row("vc", "c", ["a"], split="validation"),
+                self.row("va", "a", ["c"], split="validation")]
+        matches, pairs, report = build_pairs(rows, self.catalogs, vlm=True, max_cross_negatives=1)
+        self.assertEqual(report["active_objects"]["scene"], ["a", "b"])
+        self.assertEqual({m["window_id"] for m in matches}, {"a0", "a1", "b0", "b1"})
+        self.assertFalse(any(m["scoring_object_id"] == "c" for m in matches))
+        self.assertEqual(report["counts"]["supported_windows"], 4)
+        self.assertEqual(report["counts"]["unsupported_windows"], 3)
+        self.assertEqual(report["split_counts"]["validation"]["supported_windows"], 0)
+        self.assertEqual(report["scenes"]["scene"]["split_counts"]["validation"]["supported_objects"], [])
+        self.assertEqual(report["scenes"]["scene"]["unsupported_windows_by_target"], {"c": 2, "a": 1})
+        self.assertEqual(Counter(p["pair_type"] for p in pairs), {"instruction_swap": 4, "cross_trajectory": 4})
+        self.assertEqual(report["split_counts"]["validation"]["pairs"], 0)
+        only, swaps, _ = build_pairs(rows, self.catalogs, vlm=True, max_cross_negatives=0)
+        self.assertEqual(only, matches)
+        self.assertEqual(swaps, [p for p in pairs if p["pair_type"] == "instruction_swap"])
+
+    def test_rejects_malformed_evidence_even_for_unsupported_windows(self):
+        valid = self.row("w1", "a", ["b"])
+        invalid = [{"vlm_opponents": rivals} for rivals in
+                   (None, [], "b", ["a"], ["b", "b"], ["unknown"], [12])]
+        invalid.extend([{"vlm_stage": ""}, {"vlm_stage": None}, {"phase": "target_selection"},
+                        {"window_start": -1}, {"window_target_object": "unknown"}])
+        for overrides in invalid:
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                build_pairs([dict(valid, **overrides)], self.catalogs, vlm=True)
+        for key in ("vlm_stage", "vlm_opponents", "window_start"):
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                build_pairs([{k: v for k, v in valid.items() if k != key}], self.catalogs, vlm=True)
+
+
 if __name__ == "__main__":
     unittest.main()
