@@ -1,4 +1,4 @@
-"""Plan, annotate, and build pairwise VLM pick preferences from existing V2 data.
+"""Plan, annotate, and build hybrid rule/VLM pick preferences from existing V2 data.
 
 Run each stage separately. Only the explicit label command sends images.
 See eval/build_vlm_preferences.md for examples and the privacy boundary.
@@ -13,14 +13,16 @@ import re
 import tempfile
 
 if __package__:
+    from .pick_hybrid import HYBRID_PLAN_VERSION, budget, hybrid_config, route_comparison, route_of
     from .pick_preference_dataset import PreferenceDataset
-    from .pick_preference_pairs import build_pairs
+    from .pick_preference_pairs import build_pairs, comparison_catalogs
     from .pick_vlm_api import make_payload, request_vote
     from .pick_vlm_plan import (VERSION, digest, load_frames, load_reference, original, plan_requests,
                                 relative, write_json, write_review)
 else:
+    from pick_hybrid import HYBRID_PLAN_VERSION, budget, hybrid_config, route_comparison, route_of
     from pick_preference_dataset import PreferenceDataset
-    from pick_preference_pairs import build_pairs
+    from pick_preference_pairs import build_pairs, comparison_catalogs
     from pick_vlm_api import make_payload, request_vote
     from pick_vlm_plan import (VERSION, digest, load_frames, load_reference, original, plan_requests,
                                relative, write_json, write_review)
@@ -35,13 +37,23 @@ def _plan(work):
     plan = _read(work / "plan.json")
     ids = [j["id"] for j in plan["jobs"]]
     modes = plan["modes"]
-    if (plan["version"] != VERSION or not ids or len(set(ids)) != len(ids)
+    routing = plan.get("routing", "vlm")
+    expected_version = HYBRID_PLAN_VERSION if routing == "hybrid" else VERSION
+    if (plan["version"] != expected_version or not ids or len(set(ids)) != len(ids)
+            or routing not in ("hybrid", "vlm") or (routing == "hybrid") != ("hybrid" in plan)
             or any(not re.fullmatch("[0-9a-f]{64}", key) for key in ids)
-            or any(("reference" in j) != plan.get("mark_candidates", False) for j in plan["jobs"])
+            or any(("reference" in j) != (plan.get("mark_candidates", False) and route_of(j) == "vlm")
+                   for j in plan["jobs"])
             or any(("inventory" in j) != plan.get("scene_inventory", False) for j in plan["jobs"])
             or not modes or modes[0] != "motion" or len(modes) != len(set(modes))
             or set(modes) - {"motion", "reverse", "start"}):
         raise ValueError("Invalid plan or plan version")
+    for job in plan["jobs"]:
+        if ("geometry" in job) != (routing == "hybrid") or (
+                routing == "hybrid" and job["geometry"] != route_comparison(job, plan["hybrid"])):
+            raise ValueError("Invalid hybrid routing decision")
+    if "routing" in plan and plan.get("budget") != budget(plan):
+        raise ValueError("Invalid plan request budget")
     return plan
 
 
@@ -72,6 +84,8 @@ def _read_vote(path, signature):
 
 def _requests(work, plan, session):
     for job in plan["jobs"]:
+        if route_of(job) != "vlm":
+            continue
         frames = load_frames(work, job)
         reference = load_reference(work, job)
         for mode in plan["modes"]:
@@ -84,8 +98,14 @@ def _requests(work, plan, session):
 def label(args):
     work = args.work_dir.resolve()
     plan = _plan(work)
+    total = budget(plan)["requests"]
+    if not total:
+        print("No VLM requests. Run build directly.")
+        return
     if not plan.get("scene_inventory"):
         print("Legacy plan without scene inventory. Run plan in a new directory to include object counts.")
+    if "catalog_targets" not in plan:
+        print("Existing plan uses its original opponent list. Re-plan in a new directory to expand it.")
     api_key = os.environ.get("VLM_API_KEY", "").strip()
     if not args.endpoint or not args.model or not api_key:
         raise ValueError("Set VLM_ENDPOINT (full chat/completions URL), VLM_MODEL and VLM_API_KEY")
@@ -103,7 +123,6 @@ def label(args):
         with path.open("w", encoding="utf-8") as stream:
             json.dump(session, stream)
     (work / "votes").mkdir(exist_ok=True)
-    total = len(plan["jobs"]) * len(plan["modes"])
     sent = cached = 0
     for job, mode, path, signature, payload in _requests(work, plan, session):
         if path.is_file():
@@ -126,8 +145,7 @@ def label(args):
     print("Complete. {} new votes, {} reused.".format(sent, cached))
 
 
-def decide(job, votes):
-    """Only the explicit comparison is usable. A vote is not a global class."""
+def _vote_result(job, votes):
     primary = votes["motion"]["choice"]
     result = primary
     if primary in ("A", "B"):
@@ -138,13 +156,33 @@ def decide(job, votes):
             result = "pick_conflict"
         else:
             result = "accepted"
+    return result
+
+
+def decide(job, votes):
+    """Only the explicit comparison is usable. A vote is not a global class."""
+    route = route_of(job)
+    if route == "vlm":
+        result = _vote_result(job, votes)
+    else:
+        if votes:
+            raise ValueError("Unexpected VLM vote for local comparison")
+        result = "accepted" if route == "rule" else "geometry_abstained"
     decision = {"job_id": job["id"], "window_id": job["window_id"], "split": job["split"],
                 "task": job["task"], "stage": job["stage"], "a": job["a"], "b": job["b"],
-                "picked": job["picked"], "v2_status": job["v2_status"], "votes": votes, "result": result}
+                "picked": job["picked"], "v2_status": job["v2_status"], "votes": votes,
+                "route": route, "result": result}
+    if "geometry" in job:
+        decision["geometry"] = job["geometry"]
     if "reference" in job:
         decision["reference"] = job["reference"]
     if "inventory" in job:
         decision["inventory"] = job["inventory"]
+    # Neither a geometric diagnostic nor the start control can overrule a VLM tie.
+    if "start_context" in job:
+        gains = job["start_context"]["gain_mm"]
+        rival = job["b"] if job["picked"] == job["a"] else job["a"]
+        decision["pick_minus_rival_gain_mm"] = gains[job["picked"]] - gains[rival]
     return decision
 
 
@@ -152,6 +190,13 @@ def _decisions(work, plan, session):
     if digest(plan) != session["plan_hash"]:
         raise ValueError("Plan changed after labeling")
     votes = defaultdict(dict)
+    checked = set()
+    for job in plan["jobs"]:
+        if route_of(job) != "vlm":
+            key = digest([job["frames"], job["offsets"]])
+            if key not in checked:
+                load_frames(work, job)
+                checked.add(key)
     for job, mode, path, signature, _ in _requests(work, plan, session):
         if not path.is_file():
             raise ValueError("Missing {} vote for {}. Run label again to resume.".format(mode, job["id"]))
@@ -161,20 +206,25 @@ def _decisions(work, plan, session):
 
 def _annotate(windows, episodes, decisions, plan, catalogs):
     by_id = {w["window_id"]: w for w in windows}
-    approved = defaultdict(list)
+    tasks = dict(plan.get("episode_tasks", {}))
+    approved = defaultdict(dict)
     reasons = defaultdict(set)
     for j, d in zip(plan["jobs"], decisions):
         w = by_id[j["window_id"]]
         catalog = catalogs[w["scene_variant_id"]]
+        episode = w["source_id"] + ":" + w["trajectory_id"]
         if (j["picked"] != w["trajectory_picked_object_id"]
                 or j["picked"] not in (j["a"], j["b"]) or j["a"] == j["b"]
                 or j["split"] != w["split"] or j["variant"] != w["scene_variant_id"]
+                or tasks.setdefault(episode, j["task"]) != j["task"]
+                or j["stage"] != w.get("vlm_stage", j["stage"])
                 or any(catalog[j[key]] != j["prompt_" + key] for key in ("a", "b"))):
             raise ValueError("Job disagrees with original preference index")
         reasons[w["window_id"]].add(d["result"])
         w["vlm_stage"] = j["stage"]
         if d["result"] == "accepted":
-            approved[w["window_id"]].append(j["a"] if j["b"] == j["picked"] else j["b"])
+            rival = j["a"] if j["b"] == j["picked"] else j["b"]
+            approved[w["window_id"]][rival] = route_of(j)
 
     # Retain the entire candidate universe for auditing, never carry V2
     # supervision over to an unjudged, tied or rejected comparison.
@@ -190,16 +240,41 @@ def _annotate(windows, episodes, decisions, plan, catalogs):
                  window_target_object=None, phase="unknown", label_confidence="unverified",
                  label_weight=0.0, abstain_reason="vlm_" + ("+".join(sorted(reasons[wid])) or "not_requested"))
         if approved[wid]:
+            sources = set(approved[wid].values())
+            source = "hybrid" if len(sources) > 1 else next(iter(sources))
             w.update(label_status="auto_labeled", selected_for_training=True,
                      window_target_object=w["trajectory_picked_object_id"], phase="directed_motion",
-                     label_confidence="vlm_pick_agreement", label_weight=1.0, abstain_reason=None,
-                     vlm_opponents=sorted(approved[wid]))
+                     label_confidence=source + "_pick_agreement", label_weight=1.0, abstain_reason=None,
+                     vlm_opponents=sorted(approved[wid]), opponent_sources=approved[wid])
             selected.append(w)
             counts[w["source_id"], w["trajectory_id"]] += 1
+    for row in episodes + windows:
+        task = tasks.get(row["source_id"] + ":" + row["trajectory_id"])
+        if task and row.setdefault("task_key", task) != task:
+            raise ValueError("Inconsistent task identity in VLM plan")
     for episode in episodes:
         count = counts[episode["source_id"], episode["trajectory_id"]]
         episode.update(auto_labeled_windows=count, selected_windows=count)
     return selected
+
+
+def _start_contexts(work, plan, selected):
+    """Compact visual descriptors of unmarked query-start views for ranking only."""
+    from PIL import Image
+
+    needed = {row["window_id"] for row in selected}
+    contexts = {}
+    for job in plan["jobs"]:
+        wid = job["window_id"]
+        if wid not in needed or wid in contexts:
+            continue
+        rgb = []
+        # _decisions already verified every frame hash. Read only t=0.
+        for sha in job["frames"]["0"]:
+            with Image.open(work / "frames" / (sha + ".jpg"), formats=["JPEG"]) as image:
+                rgb.extend(v / 255.0 for v in image.convert("RGB").resize((8, 8)).tobytes())
+        contexts[wid] = {"rgb": rgb, "relative_mm": job.get("start_context", {}).get("relative_mm")}
+    return contexts
 
 
 def _summary(decisions):
@@ -208,10 +283,21 @@ def _summary(decisions):
         c = by_task[d["task"] + " / " + d["split"]]
         c["comparisons"] += 1
         c[d["result"]] += 1
+        c["route_" + d["route"]] += 1
+        if "geometry" in d:
+            c[d["geometry"]["phase"] + "_" + d["route"]] += 1
         c["v2_" + d["v2_status"]] += 1
         if d["result"] == "accepted":
+            c["accepted_by_" + d["route"]] += 1
             c["accepted_from_" + d["v2_status"]] += 1
             c["accepted_for_" + d["picked"]] += 1
+            if "start" in d["votes"]:
+                start = d["votes"]["start"]["choice"]
+                if start in ("A", "B"):
+                    start = "same" if start == d["votes"]["motion"]["choice"] else "reversed"
+                c["accepted_start_" + start] += 1
+            if "pick_minus_rival_gain_mm" in d:
+                c["accepted_nonpositive_relative_gain"] += int(d["pick_minus_rival_gain_mm"] <= 0)
         for mode, vote in d["votes"].items():
             choice = vote["choice"]
             c[mode + "_choice_" + choice] += 1
@@ -232,15 +318,24 @@ def build(args):
     manifest, episodes, windows, fp = original(folder)
     if fp != plan["source_fingerprint"]:
         raise ValueError("Original V2 index changed or mismatched")
-    session = _read(work / "session.json")
+    if "hybrid" in plan and plan["hybrid"] != hybrid_config(manifest):
+        raise ValueError("Hybrid thresholds disagree with original V2 index")
+    counts = budget(plan)
+    if counts["requests"] and not (work / "session.json").is_file():
+        raise ValueError("Missing VLM session. Run label before build.")
+    session = _read(work / "session.json") if counts["requests"] else {"plan_hash": digest(plan)}
     decisions = _decisions(work, plan, session)
     config = manifest["config"]
-    selected = _annotate(windows, episodes, decisions, plan, manifest["catalogs"])
+    catalogs = comparison_catalogs(manifest)
+    selected = _annotate(windows, episodes, decisions, plan, catalogs)
+    contexts = _start_contexts(work, plan, selected) if args.max_cross_negatives else None
     matches, pairs, pair_report = build_pairs(
-        selected, manifest["catalogs"], min_train_trajectories=config["min_train_trajectories"],
-        max_cross_negatives=args.max_cross_negatives, seed=plan["seed"], vlm=True)
+        selected, catalogs, min_train_trajectories=config["min_train_trajectories"],
+        max_cross_negatives=args.max_cross_negatives, seed=plan["seed"], vlm=True, start_contexts=contexts)
     report = {
         "label_mode": VERSION, "episodes": len(episodes), "candidate_windows": len(windows),
+        "routing": plan.get("routing", "vlm"), "budget": counts,
+        "accepted_by": Counter(d["route"] for d in decisions if d["result"] == "accepted"),
         "mark_candidates": plan.get("mark_candidates", False),
         "scene_inventory": plan.get("scene_inventory", False),
         "skipped_references": len(plan.get("skipped_references", [])),
@@ -261,9 +356,12 @@ def build(args):
                   hdf5_path=paths[0], additional_hdf5_paths=paths[1:], max_windows_per_trajectory_phase=0)
     manifest.pop("approach", None)
     manifest.update(label_version=VERSION, active_objects=pair_report["active_objects"],
+                    swap_candidates=pair_report["swap_candidates"], sampling_policy="task_target_v1",
+                    cross_support="min_train_trajectories", cross_matching="reciprocal_start_context",
                     pair_types=["instruction_swap"] + (["cross_trajectory"] if args.max_cross_negatives else []),
-                    label_semantics="Pick-compatible VLM preferences only for explicitly compared instructions.",
-                    vlm=dict(session, source_fingerprint=fp, modes=plan["modes"], splits=plan["splits"],
+                    label_semantics="Pick-compatible preferences only for explicitly compared instructions.",
+                    vlm=dict(session, routing=report["routing"], hybrid=plan.get("hybrid"),
+                             source_fingerprint=fp, modes=plan["modes"], splits=plan["splits"],
                              mark_candidates=report["mark_candidates"], scene_inventory=report["scene_inventory"],
                              sampling_seed=plan["seed"], limit_per_task=plan["limit_per_task"],
                              media=plan["media"], decisions_hash=digest(decisions), audit="vlm_votes.jsonl"))
@@ -284,6 +382,7 @@ def build(args):
     print("Output:", out)
     print("Review:", write_review(work, plan, decisions))
     print("Decisions:", dict(report["decisions"]))
+    print("Accepted by:", dict(report["accepted_by"]))
     for split, stats in pair_report["split_counts"].items():
         print("{}: {} swaps, {} cross".format(split, stats["instruction_swap_pairs"], stats["cross_trajectory_pairs"]))
     if not all(pair_report["split_counts"][s]["pairs"] for s in ("train", "validation")):
@@ -303,6 +402,8 @@ def main(argv=None):
     p.add_argument("--tasks", type=int, nargs="+", help="One-based CF task numbers, e.g. 3 10 for Spatial 03/10")
     p.add_argument("--splits", nargs="+", choices=("train", "validation", "test"), default=["train"])
     p.add_argument("--limit-per-task", type=int, default=25, help="Pilot window cap per task, 0 for all")
+    p.add_argument("--routing", choices=("hybrid", "vlm"), default="hybrid",
+                   help="Default: use VLM only for unresolved early comparisons. vlm sends all comparisons.")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--reverse-check", action="store_true", help="Require agreement under a second A/B order")
     p.add_argument("--start-control", action="store_true", help="Also query the start frame; diagnostic only")
@@ -315,7 +416,8 @@ def main(argv=None):
     p = sub.add_parser("build", help="Offline. Convert completed votes into Scorer indices.")
     p.add_argument("--preferences-dir", type=Path, help="Override location if V2 files have moved")
     p.add_argument("--output-dir", type=Path, required=True)
-    p.add_argument("--max-cross-negatives", type=int, default=0, help="Optional reciprocal, stage-matched pairs")
+    p.add_argument("--max-cross-negatives", type=int, default=2,
+                   help="Max reciprocal neighbors per window (default 2, 0 for swaps only)")
     p.set_defaults(func=build)
     for stage in sub.choices.values():
         stage.add_argument("--work-dir", type=Path, required=True)

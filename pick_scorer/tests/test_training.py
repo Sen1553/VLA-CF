@@ -23,15 +23,16 @@ from pick_scorer.data import PairIndex
 from pick_scorer.engine import evaluate_pairs, make_predict
 from pick_scorer.evaluate import evaluate
 from pick_scorer.inference import PickScorer
+from pick_scorer.holdout import combine
 from pick_scorer.model import ScorerConfig, init_params, score, action_gradient
-from pick_scorer.reporting import pair_fingerprint
+from pick_scorer.reporting import format_comparison, pair_fingerprint
 from pick_scorer.train import Args, _validation_warnings, train
 
 
-def synthetic_cache(directory, output):
+def synthetic_cache(directory, output, include_test=False):
     """Numerical fixture with no pretrained encoder; only tests call this."""
     dataset = PreferenceDataset(directory)
-    matches = [row for row in read_jsonl(directory / "matches.jsonl") if row["split"] != "test"]
+    matches = [row for row in read_jsonl(directory / "matches.jsonl") if include_test or row["split"] != "test"]
     rng = np.random.default_rng(12)
     with h5py.File(output, "w") as handle:
         handle.attrs.update(schema="pick_scorer_features_v1", run_status="complete",
@@ -128,6 +129,27 @@ class TrainingIntegrationTest(unittest.TestCase):
     def run_training(self, args):
         with contextlib.redirect_stdout(io.StringIO()):
             return train(args)
+
+    def test_held_out_action_masking_on_same_checkpoint_and_same_pairs(self):
+        other = self.directory / "other.hdf5"
+        write_source(other)
+        with h5py.File(other, "r+") as handle:
+            for g in handle["data"].values():
+                g.attrs.update(task_key="libero_cf_spatial/10-test.bddl", scene_id="held",
+                               split_group_id="held/" + str(g.attrs["init_state_id"]))
+        second, joint = self.directory / "second", self.directory / "joint"
+        with contextlib.redirect_stdout(io.StringIO()):
+            build_pick_preferences(BuildArgs(other, output_dir=second))
+        combine([self.preferences, second], joint, ["spatial:10"])
+        features = self.directory / "joint.hdf5"
+        synthetic_cache(joint, features, include_test=True)
+        args = dataclasses.replace(self.args, preferences_dir=joint, features=features, state_mode="none")
+        self.run_training(args)
+        full, masked = [evaluate(joint, features, args.output_dir / "best.npz", split="test",
+                                 batch_size=4, ablate_actions=value)[0] for value in (False, True)]
+        self.assertEqual(full["pair_set_sha256"], masked["pair_set_sha256"])
+        self.assertEqual(set(full["metrics"]["by_task"]), {"libero_cf_spatial/10-test.bddl"})
+        self.assertIn("10-test.bddl", format_comparison(full, masked))
 
     def test_normalization_uses_unique_train_windows_and_excludes_validation(self):
         with h5py.File(self.features, "r+") as handle:

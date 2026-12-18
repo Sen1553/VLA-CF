@@ -25,6 +25,15 @@ def record(identifier, margin=1.0, **extra):
 
 
 class PairMetricsTest(unittest.TestCase):
+    def test_task_scoped_targets_do_not_merge_reused_instance_names(self):
+        rows = [record(str(i), task_key="spatial", target_object_id="bowl_1") for i in range(3)]
+        rows.append(record("ood", task_key="ood", target_object_id="bowl_1", margin=-1.))
+        metrics = aggregate_pair_metrics(rows)
+        self.assertEqual(metrics["pair_accuracy"], .75)
+        self.assertEqual(metrics["macro_type_target_accuracy"], .5)
+        self.assertEqual(metrics["by_task"]["ood"]["count"], 1)
+        self.assertEqual(metrics["by_target"]["spatial::bowl_1"]["count"], 3)
+
     def test_tie_credit_margin_and_softplus_loss(self):
         rows = [record("positive", positive_score=2.0, negative_score=1.0),
                 record("negative", margin=-1.0),

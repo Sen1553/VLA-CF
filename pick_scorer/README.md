@@ -2,7 +2,9 @@
 
 本目录接收 `build_pick_preferences.py` 的输出，实现特征导出、偏好训练、验证、断点恢复和动作梯度计算。原始 HDF5、偏好索引以及 π0.5 权重保持只读。
 
-**Object04 当前推荐流程** 见 [早期窗口、无本体评分头与 Flow Matching 引导](selection_guide.md)。从原始 HDF5 重建索引后，使用同一份新版 `openpi-cf` 导出特征、训练并启动专用引导服务。梯度和仿真回放见 [验证指南](../eval/pick_guidance_validation.md)。
+**跨套件训练** 见[几何规则和 VLM 分阶段标注](../eval/build_vlm_preferences.md)和[整任务留出及动作消融](holdout.md)。新版索引按任务、偏好类型、正目标、阶段、轨迹、窗口逐级均衡采样。评估按任务区分同名目标。三个 suite 共用同一个评分头，训练命令指定 `--state-mode none`。
+
+**旧版单任务实验** 见 [早期窗口、无本体评分头与 Flow Matching 引导](selection_guide.md)。从原始 HDF5 重建索引后，使用同一份新版 `openpi-cf` 导出特征、训练并启动专用引导服务。梯度和仿真回放见 [验证指南](../eval/pick_guidance_validation.md)。
 
 ## 模型与输入
 
@@ -122,13 +124,13 @@ openpi-cf/.venv/bin/python -m pick_scorer.train \
 
 这一步只读取特征缓存，不重新加载 π0.5 或原始图像。默认学习率 1e-4、AdamW weight decay 1e-4、梯度范数裁剪 1.0、早停 patience 8。每轮默认采样 `ceil(训练 pair 数 / batch_size)` 个 batch，使用有放回均衡采样。
 
-为处理当前 BBQ/salad 不平衡，采样依次平衡：
+新版 VLM 和联合索引采用 `task_target_v1`，依次平衡以下层级。
 
 ```text
-pair_type → (scene, 正侧目标类别) → phase → 正侧轨迹 → 正侧窗口 → pair
+task_key → pair_type → 正侧目标实例 → phase → 正侧轨迹 → 正侧窗口 → pair
 ```
 
-当前两种 pair_type 的总采样权重各为 0.5，同一类型内 BBQ/salad 总权重各半。这是概率平衡，不保证每个 mini-batch 的个数完全相同。相同轨迹切出更多窗口或给正窗口增加更多负例，都不会自动放大其所属层级的总权重。
+每个有偏好对的任务获得相同的总采样概率。任务内两类偏好都有时各占一半，只有换指令对时全部分给这一类。给正窗口增加更多负例不会放大该窗口的总权重。旧索引保留原有的偏好类型、场景与目标联合分组。新版评估将任务编号与实例 ID 共同作为目标标识，避免在不同布局间混淆同名黑碗。
 
 默认索引使用[接近趋势标注](../eval/build_pick_preferences.md)。强监督窗口权重 1，弱监督窗口权重 0.5，两种偏好对均用两侧较小的权重计算训练损失。弱监督仅在离线标注时参考后续两窗。特征导出仍然用起始观测和评价指令，训练读取当前窗口的 5 步动作。验证和早停指标不按置信度加权。切换索引后需重新导出特征并训练。
 

@@ -46,7 +46,7 @@ class Args:
 def _validation_warnings(train_index, validation_index):
     """Selection uses nonempty metric cells only, so report missing coverage."""
     def cells(index):
-        return {(row["pair_type"], row["scene_id"], row["positive_target_object"])
+        return {(row["pair_type"], row.get("task_key", row["scene_id"]), row["positive_target_object"])
                 for row in index.pair_rows}
 
     warnings = []
@@ -57,7 +57,7 @@ def _validation_warnings(train_index, validation_index):
                         "Balanced metrics omit absent groups.".format(len(missing), ", ".join(examples[:4])))
     targets, groups = defaultdict(set), defaultdict(set)
     for row in validation_index.pair_rows:
-        scene, target = row["scene_id"], row["positive_target_object"]
+        scene, target = row.get("task_key", row["scene_id"]), row["positive_target_object"]
         targets[scene].add(target)
         groups[scene, target].add(row["positive_split_group_id"])
     if any(len(values) < 2 for values in targets.values()):

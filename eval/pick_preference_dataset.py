@@ -128,6 +128,12 @@ class PreferenceDataset:
             if window["label_status"] == "auto_labeled":
                 _text(window, "window_target_object", window_id)
                 _weight(window, window_id)
+                if "vlm_opponents" in window:
+                    rivals = window["vlm_opponents"]
+                    if (not isinstance(rivals, list) or not rivals or window["window_target_object"] in rivals
+                            or window["window_target_object"] != window.get("trajectory_picked_object_id")):
+                        raise ValueError("{}: invalid VLM winner or opponents".format(window_id))
+                    _text(window, "vlm_stage", window_id)
 
         for match_id, match in self._matches.items():
             window = _reference(self._windows, match.get("window_id"), match_id)
@@ -143,6 +149,8 @@ class PreferenceDataset:
                 raise ValueError("{}: match_label must be 0 or 1".format(match_id))
             if label != int(scoring_object == window["window_target_object"]):
                 raise ValueError("{}: match_label disagrees with window_target_object".format(match_id))
+            if "vlm_opponents" in window and not label and scoring_object not in window["vlm_opponents"]:
+                raise ValueError("{}: negative lacks an accepted VLM comparison".format(match_id))
             _weight(match, match_id)
 
         for pair_id, pair in self._pairs.items():
@@ -160,6 +168,8 @@ class PreferenceDataset:
             negative_window = self._windows[negative["window_id"]]
             if positive_window.get("scene_variant_id") != negative_window.get("scene_variant_id"):
                 raise ValueError("{}: scene variants differ across pair".format(pair_id))
+            if positive_window.get("task_key") != negative_window.get("task_key"):
+                raise ValueError("{}: task differs across pair".format(pair_id))
             pair_type = pair.get("pair_type")
             if pair_type == "instruction_swap":
                 if positive["window_id"] != negative["window_id"]:
@@ -175,6 +185,11 @@ class PreferenceDataset:
                 negative_phase = _text(negative_window, "phase", pair_id)
                 if positive_phase != negative_phase:
                     raise ValueError("{}: {} must use the same phase".format(pair_id, pair_type))
+                if "vlm_opponents" in positive_window or "vlm_opponents" in negative_window:
+                    if (positive_window.get("vlm_stage") != negative_window.get("vlm_stage")
+                            or negative_window["window_target_object"] not in positive_window.get("vlm_opponents", [])
+                            or positive_window["window_target_object"] not in negative_window.get("vlm_opponents", [])):
+                        raise ValueError("{}: missing same-stage reciprocal VLM evidence".format(pair_id))
                 if pair_type == "same_context_action":
                     if positive_window["split_group_id"] != negative_window["split_group_id"]:
                         raise ValueError("{}: same_context_action must use the same split_group_id".format(pair_id))

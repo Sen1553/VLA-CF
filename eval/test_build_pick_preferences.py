@@ -133,7 +133,10 @@ class BuildPickPreferencesTest(unittest.TestCase):
                 self.assertEqual(set(item["inputs"]), {"image", "wrist_image", "state", "actions", "prompt"})
                 self.assertEqual(item["inputs"]["actions"].shape, (5, 7))
                 self.assertFalse(np.any(item["inputs"]["actions"] == 9999.0))
-                self.assertNotEqual(item["inputs"]["prompt"], COLLECTION_PROMPT)
+                if expected == 1:
+                    self.assertNotEqual(item["inputs"]["prompt"], COLLECTION_PROMPT)
+        self.assertTrue(any(m["scoring_prompt"] == COLLECTION_PROMPT and m["match_label"] == 0
+                            for m in read_rows(self.output, "matches")))
         self.assertEqual(hashlib.sha256(self.source.read_bytes()).hexdigest(), original_hash)
         self.assertEqual({path.name for path in self.output.iterdir()}, {
             "manifest.json", "report.json", "episodes.jsonl", "windows.jsonl", "matches.jsonl", "pairs.jsonl"})

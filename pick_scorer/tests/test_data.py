@@ -121,6 +121,23 @@ class PairIndexTest(unittest.TestCase):
         self.assertAlmostEqual(index.sampling_weights.sum(), 1.0, places=14)
         self.assertTrue(np.all(index.sampling_weights > 0))
 
+    def test_task_balance_even_with_shared_scene_and_one_task_without_cross(self):
+        f = self.fixture
+        f.manifest["sampling_policy"] = "task_target_v1"
+        a = f.window("a")
+        b = f.window("b", target="object_b")
+        c = f.window("c")
+        a["task_key"] = b["task_key"] = "spatial"
+        c["task_key"] = "ood"
+        f.pair("swap_a", a)
+        f.pair("swap_b", b)
+        f.pair("cross_a", a, b, "cross_trajectory")
+        f.pair("swap_c1", c)
+        f.pair("swap_c2", c)
+        f.write()
+        self.assertEqual(self.weights_by_id(PairIndex(f.directory, "train")),
+                         {"swap_a": .125, "swap_b": .125, "cross_a": .25, "swap_c1": .25, "swap_c2": .25})
+
     def phase_index(self):
         self.fixture.manifest["phase_sampling_weights"] = {
             "target_selection": 0.45, "approach": 0.35, "pregrasp": 0.15, "grasp": 0.05}

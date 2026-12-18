@@ -1,8 +1,8 @@
 """Resolve pick instructions from recorded CF task metadata, without a simulator.
 
 The set of physical competitors can be larger than the set of unambiguous
-instructions. In particular an OOD replacement can invalidate a relation to a
-reference object, even when the BDDL region still has its original name.
+instructions. For relative locations, resolve the occupant of each reference
+region from the BDDL initial state, including after object substitutions.
 """
 
 from collections import Counter
@@ -64,16 +64,19 @@ def scene_variant_id(group):
 _NAMES = {
     "cookies": "cookie box", "glazed_rim_porcelain_ramekin": "ramekin",
     "coke": "coke can", "cup": "cup", "beer": "beer", "apple": "apple", "banana": "banana",
+    "plate": "plate",
 }
 
-# Each location is a recorded BDDL init predicate, not an instance-number
-# convention. Require the reference to actually be present in this layout.
+# These region names describe layout slots. In an OOD scene the actual occupant
+# of the box slot might be a beer, and the ramekin slot might contain a banana.
+_TABLE_RELATIONS = {
+    "main_table_between_plate_ramekin_region": ("between the {} and the {}", ("plate", "ramekin")),
+    "main_table_next_to_ramekin_region": ("next to the {}", ("ramekin",)),
+    "main_table_next_to_box_region": ("next to the {}", ("box",)),
+    "main_table_next_to_plate_region": ("next to the {}", ("plate",)),
+}
+
 _BOWL_LOCATIONS = {
-    ("on", "main_table_between_plate_ramekin_region"): (
-        "between the plate and the ramekin", "glazed_rim_porcelain_ramekin_1"),
-    ("on", "main_table_next_to_ramekin_region"): ("next to the ramekin", "glazed_rim_porcelain_ramekin_1"),
-    ("on", "main_table_next_to_box_region"): ("next to the cookie box", "cookies_1"),
-    ("on", "main_table_next_to_plate_region"): ("next to the plate", "plate_1"),
     ("on", "main_table_table_center"): ("from table center", "main_table"),
     ("on", "glazed_rim_porcelain_ramekin_1"): ("on the ramekin", "glazed_rim_porcelain_ramekin_1"),
     ("on", "cookies_1"): ("on the cookie box", "cookies_1"),
@@ -83,9 +86,27 @@ _BOWL_LOCATIONS = {
 }
 
 
+def _table_reference(slot, facts):
+    region = "main_table_{}_region".format(slot)
+    occupants = [obj for p, obj, place in facts if p == "on" and place == region]
+    if len(occupants) != 1:
+        return None
+    kind = occupants[0].rsplit("_", 1)[0]
+    if sum(obj.rsplit("_", 1)[0] == kind for _, obj, _ in facts) != 1:
+        return None
+    return _NAMES.get(kind)
+
+
 def _bowl_description(name, facts):
     locations = [(p, place) for p, obj, place in facts if obj == name]
-    if len(locations) != 1 or locations[0] not in _BOWL_LOCATIONS:
+    if len(locations) != 1:
+        return None
+    predicate, region = locations[0]
+    if predicate == "on" and region in _TABLE_RELATIONS:
+        template, slots = _TABLE_RELATIONS[region]
+        refs = [_table_reference(slot, facts) for slot in slots]
+        return "black bowl " + template.format(*refs) if all(refs) else None
+    if locations[0] not in _BOWL_LOCATIONS:
         return None
     phrase, reference = _BOWL_LOCATIONS[locations[0]]
     if reference != "main_table" and not any(obj == reference for _, obj, _ in facts):
@@ -124,6 +145,8 @@ def catalog_for_episode(group, *, include_override=True):
             continue
         if target not in kinds:
             raise ValueError("Requested target is not a candidate: {}".format(target))
+        if duplicates[prompt] > 1:
+            continue
         if kinds[target] == "akita_black_bowl":
             text = prompt.lower().rstrip(".")
             if (("ramekin" in text and "glazed_rim_porcelain_ramekin_1" not in kinds)

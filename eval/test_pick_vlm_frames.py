@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -39,6 +40,14 @@ class FrameReaderTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "identity"):
                 reader.frames(dict(first, window_start=5))
             frames = reader.frames(first)
+            context = reader.start_context(first)
+            self.assertEqual(context["relative_mm"]["milk_1"], [-200., 250., 0.])
+            self.assertEqual(context["initial_distance_mm"], 320.1562)
+            self.assertEqual(context["delta_mm"], [-90., 250., 0.])
+            later = reader.start_context(second)
+            self.assertEqual(later["initial_distance_mm"], context["initial_distance_mm"])
+            self.assertEqual(later["delta_mm"], [-62.5, 0., 0.])
+            self.assertEqual(later["relative_mm"]["milk_1"], [-110., 0., 0.])
             with h5py.File(self.raw, "r") as handle:
                 for t in (0, 5, 10):
                     self.assertEqual(frames[t], tuple(_jpeg(handle["data/demo_0/" + cam][t])
@@ -46,7 +55,37 @@ class FrameReaderTest(unittest.TestCase):
         self.raw.rename(self.raw.with_suffix(".unavailable"))
         with FrameReader(self.pref, self.page) as reader:
             self.assertEqual(reader.frames(first), frames)
+            for window, expected in ((first, context), (second, later)):
+                from_page = reader.start_context(window)
+                for field in ("relative_mm", "gain_mm"):
+                    self.assertEqual({k: expected[field][k] for k in from_page[field]}, from_page[field])
+                for field in ("delta_mm", "initial_distance_mm"):
+                    self.assertEqual(from_page[field], expected[field])
             self.assertEqual(reader.frames(second), {k - 5: v for k, v in frames.items()})
+
+    def test_review_falls_back_to_first_complete_query_if_step_zero_absent(self):
+        with h5py.File(self.raw, "r+") as handle:
+            handle["data/demo_0/policy_queries/query_000000"].attrs["executed_steps"] = 4
+        second, _ = self.build()
+        self.assertEqual(second["window_start"], 5)
+        with FrameReader(self.pref) as reader:
+            self.assertEqual(reader.start_context(second)["initial_distance_mm"], 320.1562)
+        with FrameReader(self.pref, self.page) as reader:
+            self.assertEqual(reader.start_context(second)["initial_distance_mm"], 110.)
+
+    def test_review_rejects_invalid_motion_or_initial_distance(self):
+        first, _, _ = self.build()
+        html = self.page.read_text(encoding="utf8")
+        data = html.split('<script id="pick-data" type="application/json">', 1)[1].split("</script>", 1)[0]
+        for field, value in (("distance_mm", 50.), ("path", [[0.] * 3] * 5), ("path", [[0.] * 3] * 6)):
+            with self.subTest(field=field, value=value):
+                payload = json.loads(data)
+                row = next(x for x in payload["windows"] if x["id"] == first["window_id"])
+                row[field] = value
+                self.page.write_text(html.replace(data, json.dumps(payload), 1), encoding="utf8")
+                with self.assertRaisesRegex(ValueError, "distance|path|gain"), FrameReader(
+                        self.pref, self.page) as reader:
+                    reader.start_context(first)
 
     def test_no_contact_or_closing_event_as_future_context(self):
         with h5py.File(self.raw, "r+") as handle:

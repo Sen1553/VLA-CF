@@ -80,6 +80,7 @@ def aggregate_pair_metrics(records):
     metric values None, and empty grouping dictionaries. Input is not mutated.
     """
     values, seen = [], set()
+    by_task = defaultdict(list)
     by_type, by_target, by_phase = defaultdict(list), defaultdict(list), defaultdict(list)
     by_type_target, by_initial_state = defaultdict(list), defaultdict(list)
     for index, row in enumerate(records):
@@ -105,9 +106,17 @@ def aggregate_pair_metrics(records):
         value = (credit, margin, loss)
         values.append(value)
         by_type[row["pair_type"]].append(value)
-        by_target[row["target_object_id"]].append(value)
+        target = row["target_object_id"]
+        if "task_key" in row:
+            # The same instance ID can denote different bowls in two layouts.
+            task = row["task_key"]
+            if not isinstance(task, str) or not task.strip():
+                raise ValueError("Expected nonempty task_key")
+            target = task + "::" + target
+            by_task[task].append(value)
+        by_target[target].append(value)
         by_phase[row["phase"]].append(value)
-        by_type_target[(row["pair_type"], row["target_object_id"])].append(value)
+        by_type_target[(row["pair_type"], target)].append(value)
         by_initial_state[(row["scene_id"], row["split_group_id"])].append(value)
 
     type_summaries = _summaries(by_type)
@@ -126,6 +135,7 @@ def aggregate_pair_metrics(records):
         "macro_type_target_accuracy": _mean([summary["pair_accuracy"] for summary in cell_summaries.values()]),
         "macro_initial_state_accuracy": _mean([summary["pair_accuracy"] for summary in initial_summaries.values()]),
         "by_pair_type": type_summaries,
+        "by_task": _summaries(by_task),
         "by_target": target_summaries,
         "by_phase": phase_summaries,
         "by_type_target": nested_cells,

@@ -12,25 +12,26 @@ import re
 import tempfile
 
 if __package__:
+    from .pick_hybrid import HYBRID_PLAN_VERSION, budget, hybrid_config, route_comparison, route_of
     from .pick_preference_dataset import PreferenceDataset
+    from .pick_preference_pairs import comparison_catalogs
     from .pick_vlm_camera import ProjectionError
-    from .pick_vlm_frames import FrameReader
+    from .pick_vlm_frames import FrameReader, window_exclusion
     from .pick_vlm_markers import MarkerError, render_reference
     from .pick_vlm_scene import inventory_text
     from .pick_window_labels import DIRECTIONAL_VERSION
 else:
+    from pick_hybrid import HYBRID_PLAN_VERSION, budget, hybrid_config, route_comparison, route_of
     from pick_preference_dataset import PreferenceDataset
+    from pick_preference_pairs import comparison_catalogs
     from pick_vlm_camera import ProjectionError
-    from pick_vlm_frames import FrameReader
+    from pick_vlm_frames import FrameReader, window_exclusion
     from pick_vlm_markers import MarkerError, render_reference
     from pick_vlm_scene import inventory_text
     from pick_window_labels import DIRECTIONAL_VERSION
 
 
 VERSION = "vlm_instruction_preference_v1"
-# Reconsider geometric vetoes. Never reinstate contact, multiple grasps,
-# unconfirmed retries, stationary motion, or known shared prefixes.
-RECONSIDER = {"ambiguous_motion", "local_target_not_confirmed", "insufficient_target_progress"}
 
 
 def read_rows(folder, name):
@@ -66,17 +67,9 @@ def original(directory):
     return ds.manifest, episodes, windows, fp
 
 
-def _targets(manifest, episodes):
-    # Use training pick events *before* the direction filter. Using V2
-    # active_objects would exclude an entire class in stacked scenes.
-    groups = defaultdict(set)
-    for e in episodes:
-        if e["eligible"] and e["split"] == "train":
-            groups[e["scene_variant_id"], e["actual_picked_object_id"]].add(
-                (e["source_id"], e["trajectory_id"]))
-    minimum = manifest["config"]["min_train_trajectories"]
-    return {scene: sorted(o for o in catalog if len(groups[scene, o]) >= minimum)
-            for scene, catalog in manifest["catalogs"].items()}
+def _targets(manifest):
+    """An instruction can be compared even if no rollout ever picked its target."""
+    return {scene: sorted(catalog) for scene, catalog in comparison_catalogs(manifest).items()}
 
 
 def _sample(rows, limit, seed):
@@ -123,24 +116,22 @@ def _candidates(reader, windows, episodes, targets, args):
         if not e["eligible"] or e["other_grasps"]:
             audit["ineligible_episode"] += 1
             continue
-        if w["label_status"] != "auto_labeled" and w.get("abstain_reason") not in RECONSIDER:
-            audit[w.get("abstain_reason") or "veto"] += 1
-            continue
-        if w["window_start"] + 5 >= w["first_pick_observation_index"]:
-            audit["pick_event"] += 1
-            continue
         info = reader.info(w)
         task = info["task"]
         found.add(_task_number(task))
         if args.tasks and _task_number(task) not in args.tasks:
             audit["not_requested"] += 1
             continue
-        if len(targets[scene]) < 2 or target not in targets[scene]:
-            audit["insufficient_train_targets"] += 1
-            continue
         close = info["first_close"]
-        if close is None or w["window_start"] + 5 >= close:
-            audit["not_before_first_close"] += 1
+        reason = window_exclusion(w, close)
+        if reason:
+            audit[reason] += 1
+            continue
+        if target not in targets[scene]:
+            audit["picked_object_without_unique_instruction"] += 1
+            continue
+        if len(targets[scene]) < 2:
+            audit["insufficient_catalog_targets"] += 1
             continue
         steps = close - w["window_start"]
         offsets = [v for v in info["offsets"] if w["window_start"] + v < close]
@@ -220,6 +211,9 @@ img{width:100%;display:block;border-radius:6px;margin:5px 0}b,summary{color:#047
 aside{background:#e7f5f2;border-radius:6px;padding:5px}p{margin:6px 0}small{overflow-wrap:anywhere}</style>
 <h1>同一动作，两条指令</h1><p>只评价绿色的 0 → +5 步。每列上方为主视角，下方为腕部视角。
 两侧灰色时刻仅提供上下文。判断 A、B、两者无明显优势或无法判断。</p>""")
+        if "hybrid" in plan:
+            f.write("<p>共 {comparisons} 个比较，规则通过 {rule} 个，交给 VLM {vlm} 个，"
+                    "跳过 {skip} 个。计划请求 {requests} 次，含已启用的对照。</p>".format(**budget(plan)))
         if plan.get("scene_inventory"):
             f.write("""<style>.scene{margin:10px 0 16px;background:#f2f6fa;padding:12px;border-radius:9px}
 .scene p{display:flex;flex-wrap:wrap;align-items:center;gap:6px}.scene span{padding:2px 8px;
@@ -262,9 +256,22 @@ border:1px solid #d6e1e9;border-radius:6px;background:white}.scene small{color:#
                     f.write('<img loading="lazy" src="frames/{}.jpg">'.format(sha))
                 f.write("</figure>")
             f.write("</section>")
+            if "geometry" in job:
+                g = job["geometry"]
+                phase = {"early": "前段", "near": "近物段", "undefined": "阶段未知"}[g["phase"]]
+                route = {"rule": "规则通过", "vlm": "交给 VLM", "skip": "跳过"}[route_of(job)]
+                f.write("<details><summary>查看阶段和几何证据</summary><p>{} · {} · {}</p>".format(
+                    phase, route, escape(g["reason"])))
+                if "distance_ratio" in g:
+                    f.write("<p>当前距离为初始距离的 {:.1%}</p>".format(g["distance_ratio"]))
+                if "target_gain_mm" in g:
+                    f.write("<p>稳定抓取物体相对另一候选的证据（毫米）</p>"
+                            "<p>目标接近量 {target_gain_mm:.2f} · 余弦投影优势 {cosine_lead_mm:.2f}"
+                            " · 接近量优势 {gain_lead_mm:.2f}</p>".format(**g))
+                f.write("</details>")
             if decisions is not None:
                 d = decisions[i - 1]
-                f.write("<details><summary>查看 VLM 选择、校验结果和来源</summary>")
+                f.write("<details><summary>查看标注结果和来源</summary>")
                 labels = {"motion": "多帧", "start": "仅起始帧", "reverse": "交换顺序（A、B 与上图相反）"}
                 for key, vote in d["votes"].items():
                     f.write("<p>{} · {}　{}</p>".format(labels[key], escape(vote["choice"]), escape(vote["reason"])))
@@ -291,22 +298,30 @@ def plan_requests(args):
     if plan.get("skipped_references"):
         print("Skipped candidate comparisons:", dict(Counter(
             r["reason"] for r in plan["skipped_references"])))
-    print("Planned {} comparisons, {} requests including controls. No network calls.".format(
-        len(plan["jobs"]), len(plan["jobs"]) * len(plan["modes"])))
+    print("Planned {windows} windows, {comparisons} comparisons: {rule} rule, {vlm} VLM, {skip} skipped."
+          " {requests} requests including controls. No network calls.".format(**plan["budget"]))
     print("Review:", work / "preview.html")
     return plan
 
 
 def _prepare_plan(args, folder, work, final_dir):
     manifest, episodes, windows, fp = original(folder)
-    targets = _targets(manifest, episodes)
+    hybrid = hybrid_config(manifest) if args.routing == "hybrid" else None
+    targets = _targets(manifest)
     lookup = {w["window_id"]: w for w in windows}
     jobs = []
     skipped = []
     with FrameReader(folder, args.review_html) as reader:
+        # Whole-task splitting must retain ownership even when an episode's
+        # windows were filtered out, sampled out or fall outside --splits.
+        episode_tasks = {}
+        for w in windows:
+            key = w["source_id"] + ":" + w["trajectory_id"]
+            if key not in episode_tasks:
+                episode_tasks[key] = reader.info(w)["task"]
         groups, audit = _candidates(reader, windows, episodes, targets, args)
         if not groups:
-            raise ValueError("No comparable windows. Check training coverage and filters: {}".format(dict(audit)))
+            raise ValueError("No comparable windows. Check scene catalogs and filters: {}".format(dict(audit)))
         work.mkdir(parents=True)
         (work / "frames").mkdir()
         for task in sorted(groups):
@@ -314,6 +329,7 @@ def _prepare_plan(args, folder, work, final_dir):
             print("{}: selected {} of {} windows".format(task, len(rows), len(groups[task])), flush=True)
             for r in sorted(rows, key=lambda x: x["window_id"]):
                 w = lookup[r["window_id"]]
+                r["start_context"] = reader.start_context(w)
                 inventory = reader.inventory(w)
                 inventory_text(inventory)  # Validate before saving a plan for paid requests.
                 raw = reader.frames(w)
@@ -326,11 +342,11 @@ def _prepare_plan(args, folder, work, final_dir):
                     key = digest([args.seed, r["window_id"], a, b])
                     if int(key[0], 16) % 2:
                         a, b = b, a
-                    if not catalog[a].strip() or not catalog[b].strip() or catalog[a] == catalog[b]:
-                        raise ValueError("Cannot distinguish two instructions in catalog")
                     job = dict(r, id=key, a=a, b=b, prompt_a=catalog[a], prompt_b=catalog[b], frames=frames,
                                inventory=inventory)
-                    if args.mark_candidates:
+                    if hybrid:
+                        job["geometry"] = route_comparison(job, hybrid)
+                    if args.mark_candidates and route_of(job) == "vlm":
                         try:
                             points = reader.projected_points(w, [a, b])
                             ref = render_reference(raw[0][0], *points)
@@ -348,11 +364,15 @@ def _prepare_plan(args, folder, work, final_dir):
             dict(Counter(r["reason"] for r in skipped))))
     modes = ["motion"] + (["reverse"] if args.reverse_check else []) + (["start"] if args.start_control else [])
     plan = {"version": VERSION, "source": relative(folder, final_dir), "source_fingerprint": fp, "seed": args.seed,
-            "media": "review_html" if args.review_html else "hdf5", "train_targets": targets,
+            "media": "review_html" if args.review_html else "hdf5", "catalog_targets": targets,
             "splits": args.splits, "limit_per_task": args.limit_per_task, "excluded": dict(audit),
-            "scene_inventory": True, "modes": modes, "jobs": jobs}
+            "episode_tasks": episode_tasks, "scene_inventory": True, "modes": modes, "jobs": jobs}
     if args.mark_candidates:
         plan.update(mark_candidates=True, skipped_references=skipped)
+    if hybrid:
+        plan["version"] = HYBRID_PLAN_VERSION
+        plan["hybrid"] = hybrid
+    plan.update(routing=args.routing, budget=budget(plan))
     write_review(work, plan)
     write_json(work / "plan.json", plan)
     return plan

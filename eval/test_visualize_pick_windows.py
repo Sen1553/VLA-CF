@@ -133,12 +133,12 @@ class WindowReportTest(unittest.TestCase):
             view.build_report(self.pref, self.out)
         self.assertFalse(self.out.exists())
 
-    def test_unpaired_windows_and_existing_output_are_preserved(self):
+    def test_high_cross_threshold_keeps_swaps_and_existing_output_is_preserved(self):
         summary, windows = self.report(endpoints_only=True, max_windows_per_trajectory_phase=1,
                                        min_train_trajectories=99, directional=DirectionalConfig(version="v1"))
-        self.assertEqual([summary[k] for k in ("labeled", "selected", "paired")], [30, 20, 0])
+        self.assertEqual([summary[k] for k in ("labeled", "selected", "paired")], [30, 20, 20])
         self.assertEqual(sum(w["selected"] for w in windows), 20)
-        self.assertFalse(any(w["paired"] for w in windows))
+        self.assertTrue(all(w["paired"] == w["selected"] for w in windows))
         previous = self.out.read_bytes()
         frames = json.loads(previous.decode("utf-8").split('id="frames-0">', 1)[1].split("</script>", 1)[0])
         self.assertEqual(sorted(map(int, frames)), [0, 5, 10, 15])

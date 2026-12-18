@@ -69,6 +69,8 @@ def evaluate_pairs(params, config, normalization, index, cache, batch_size=16, *
                             "phase": window["phase"], "split_group_id": window["split_group_id"],
                             "trajectory_id": window["source_id"] + ":" + window["trajectory_id"],
                             "positive_score": float(scores[i]), "negative_score": float(scores[batch_size + i])})
+            if "task_key" in row:
+                records[-1]["task_key"] = row["task_key"]
     metrics = aggregate_pair_metrics(records)
     cells = [cell for targets in metrics["by_type_target"].values() for cell in targets.values()]
     metrics["macro_type_target_loss"] = math.fsum(cell["mean_loss"] for cell in cells) / len(cells)

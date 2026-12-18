@@ -55,8 +55,9 @@ class PairIndex:
     their original fields and add positive_target_object, phase,
     positive_split_group_id, positive_source_id and positive_trajectory_id.
 
-    Sampling divides mass by pair type, (scene, positive target), phase,
+    Unified indices split mass by task, pair type, positive target, phase,
     positive trajectory, positive window, then individual pair. Legacy indices
+    use pair type and (scene, positive target) as the first two levels and
     divide equally at each level. New indices set phase priorities, subject to
     an exposure cap per positive window within each type/scene/target.
     A trajectory identity includes source_id to avoid conflating demo names in
@@ -101,6 +102,10 @@ class PairIndex:
             pair.update(positive_target_object=positive["scoring_object_id"], phase=phase,
                         positive_split_group_id=window["split_group_id"],
                         positive_source_id=window["source_id"], positive_trajectory_id=window["trajectory_id"])
+            if self.manifest.get("sampling_policy") == "task_target_v1":
+                key = window.get("task_key")
+                if not key or pair.setdefault("task_key", key) != key:
+                    raise ValueError("Missing or inconsistent task_key for " + pair["pair_id"])
         self.phase_prior = self.manifest.get("phase_sampling_weights")
         if self.phase_prior is not None:
             if (not isinstance(self.phase_prior, dict) or not self.phase_prior
@@ -123,8 +128,11 @@ class PairIndex:
         if not len(weights):
             return weights
         tree = {}
+        task_balance = self.manifest.get("sampling_policy") == "task_target_v1"
         for index, pair in enumerate(self.pair_rows):
-            keys = (pair["pair_type"], (pair["scene_id"], pair["positive_target_object"]), pair["phase"],
+            head = ((pair["task_key"], pair["pair_type"], pair["positive_target_object"]) if task_balance
+                    else (pair["pair_type"], (pair["scene_id"], pair["positive_target_object"])))
+            keys = head + (pair["phase"],
                     (pair["positive_source_id"], pair["positive_trajectory_id"]), pair["positive_window_id"])
             node = tree
             for key in keys[:-1]:
@@ -142,6 +150,8 @@ class PairIndex:
         if self.phase_prior is None:
             distribute(tree, 1.0)
         else:
+            if task_balance:
+                raise ValueError("Legacy phase priors cannot be combined with task_target_v1")
             for targets in tree.values():
                 target_mass = 1.0 / len(tree) / len(targets)
                 for phases in targets.values():

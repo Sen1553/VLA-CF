@@ -28,6 +28,8 @@ def pair_fingerprint(records):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError("Pair fingerprint requires nonempty " + name)
             identity[name] = value
+        if "task_key" in record:
+            identity["task_key"] = record["task_key"]
         if identity["pair_id"] in seen:
             raise ValueError("Duplicate pair_id in fingerprint: " + identity["pair_id"])
         seen.add(identity["pair_id"])
@@ -195,7 +197,7 @@ def _identity_check(normal, ablated):
               or not isinstance(ablated[key], str) or not ablated[key] or normal[key] != ablated[key]):
             raise ValueError("Comparison identity mismatch: " + key)
     # Older outputs lack pair fingerprints: at least reject incompatible group counts.
-    for field in ("by_pair_type", "by_phase", "by_type_target"):
+    for field in ("by_pair_type", "by_phase", "by_type_target", "by_task"):
         def counts(groups):
             if field == "by_type_target":
                 return {kind: {target: _count(row.get("count")) for target, row in targets.items()}
@@ -240,6 +242,10 @@ def format_comparison(normal, ablated):
             raise ValueError("Comparison pair-type averaging differs: " + name)
         label = name if left[3] == "target-balanced" else name + " (raw)"
         rows.append(_comparison_row(label, left[1:3], right[1:3]))
+    for task, left in first.get("by_task", {}).items():
+        right = second["by_task"][task]
+        rows.append(_comparison_row(task + " (raw)", (left["pair_accuracy"], left["mean_loss"]),
+                                    (right["pair_accuracy"], right["mean_loss"])))
     lines += [""] + _table(("Metric group", "Full acc", "Masked acc", "Acc delta", "Full loss", "Masked loss", "Loss delta"), rows)
     lines += ["", "Deltas = full - masked. Acc delta is in percentage points; positive loss delta means masking lowered loss."]
     if full[0] is None or masked[0] is None or full[1] is None or masked[1] is None:

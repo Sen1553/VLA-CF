@@ -44,6 +44,7 @@ class Args:
     train_fraction: float = 0.7
     validation_fraction: float = 0.1
     seed: int = 7
+    # Train trajectory support for cross-trajectory comparisons only.
     min_train_trajectories: int = 2
     max_cross_negatives: int = 2
 
@@ -208,6 +209,7 @@ def build_pick_preferences(args: Args):
                 })
                 if directional:
                     episodes[-1]["scene_variant_id"] = variant
+                    episodes[-1]["task_key"] = _text(group.attrs.get("task_key", scene))
 
     splits = assign_splits(episodes, args.train_fraction, args.validation_fraction, args.seed)
     episode_index = {}
@@ -239,6 +241,7 @@ def build_pick_preferences(args: Args):
                     row["split"] = episode["split"]
                     if directional:
                         row["scene_variant_id"] = variant
+                        row["task_key"] = episode["task_key"]
                     row["selected_for_training"] = False
                 annotations.extend(labeled)
     annotations.sort(key=lambda row: row["window_id"])
@@ -328,6 +331,7 @@ def build_pick_preferences(args: Args):
         "label_version": args.directional.label_version if directional else LABEL_VERSION,
         "sources": sources, "config": config, "catalogs": catalogs,
         "active_objects": pair_report["active_objects"],
+        "swap_candidates": pair_report["swap_candidates"],
         "files": {name: name + ".jsonl" for name in ("episodes", "windows", "matches", "pairs")},
         "report": "report.json",
         "label_semantics": "Weak labels for pick target compatibility; not place success or a calibrated Q value.",

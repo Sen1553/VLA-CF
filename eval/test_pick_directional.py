@@ -108,6 +108,10 @@ class DirectionalTest(unittest.TestCase):
             source, out = Path(tmp) / "ood.hdf5", Path(tmp) / "prefs"
             write_source(source)
             task = list(_episodes("ood"))[1].attrs
+            # A known layout now describes the replacement anchor from BDDL
+            # alone. Simulate a missing relation to exercise the alias fallback.
+            task["bddl_file_content"] = task["bddl_file_content"].replace(
+                "main_table_between_plate_ramekin_region", "main_table_unmapped_region")
             names = ["coke_1", "akita_black_bowl_1", "akita_black_bowl_2", "cookies_1"]
             with h5py.File(source, "r+") as f:
                 splits = assign_splits([dict(scene_id=task["scene_id"], split_group_id=g.attrs["split_group_id"])

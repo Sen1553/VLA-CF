@@ -32,15 +32,26 @@ else:
     from visualize_pick_windows import _jpeg
 
 
+def window_exclusion(row, first_close):
+    """Apply the same physical checks to planned queries and their context frames."""
+    # V2 compares against every physical competitor. A poor margin versus a
+    # third object says nothing about a particular pair of instructions.
+    reason = row.get("abstain_reason")
+    if row["label_status"] != "auto_labeled" and reason not in (
+            "ambiguous_motion", "local_target_not_confirmed",
+            "insufficient_target_progress", "undefined_object_direction"):
+        # Includes shared prefixes, insufficient motion, contacts and unconfirmed retries.
+        return reason or "veto"
+    end = row["window_start"] + 5
+    if end >= row["first_pick_observation_index"]:
+        return "pick_event"
+    if first_close is None or end >= first_close or row["attempt_start"] != 0:
+        return "not_before_first_close"
+    return None
+
+
 def _usable(row, first_close):
-    # Allow a trajectory's locally ambiguous motion to be reconsidered. Never
-    # use contact or a transition to another attempt as extra visual evidence.
-    return (row["window_start"] + 5 < row["first_pick_observation_index"]
-            and (first_close is None or row["window_start"] + 5 < first_close)
-            and row["attempt_start"] == 0
-            and (row["label_status"] == "auto_labeled"
-                 or row["abstain_reason"] in ("ambiguous_motion", "local_target_not_confirmed",
-                                               "insufficient_target_progress")))
+    return window_exclusion(row, first_close) is None
 
 
 def _check_pair(pair):
@@ -80,6 +91,7 @@ class FrameReader:
             episode[row["window_start"]] = self._rows[row["window_id"]] = row
         self._meta = {}
         self._inventories = {}
+        self._initial_distance_mm = {}
         self._files = {}
         with ExitStack() as stack:
             if self.review_html is None:
@@ -132,6 +144,7 @@ class FrameReader:
         remaining = set(self._rows)
         self._number = {}
         self._review_names = {}
+        self._review_geometry = {}
         for x in data["windows"]:
             w = self._rows.get(x["id"])
             key = x["source"], x["demo"]
@@ -152,8 +165,21 @@ class FrameReader:
                     or x["reason"] != w["abstain_reason"] or x["split"] != w["split"]):
                 raise ValueError("{}: review window mismatch".format(x["id"]))
             names = tuple(sorted(obj["name"] for obj in x["objects"]))
-            if self._review_names.setdefault(key, names) != names:
+            if self._review_names.setdefault(key, names) != names or len(set(names)) != len(names):
                 raise ValueError("Inconsistent review object names within one episode")
+            # Review paths are relative to the EEF at t, including both t and t+5.
+            path = np.asarray(x.get("path"), dtype=float)
+            if path.shape != (6, 3) or not np.isfinite(path).all() or np.any(path[0] != 0):
+                raise ValueError("Invalid review motion path for " + x["id"])
+            self._review_geometry[x["id"]] = x["objects"], path[-1].copy()
+            # Use the earliest complete query even if it wasn't eligible for labeling.
+            if x["start"] == min(self._episodes[key]):
+                target = next((obj for obj in x["objects"] if obj["name"] == x["target"]), None)
+                distance = float(x["distance_mm"])
+                if (target is None or np.shape(target["pos"]) != (3,) or not np.isfinite(distance)
+                        or distance < 0 or not np.isclose(distance, np.linalg.norm(target["pos"]), atol=.001, rtol=0)):
+                    raise ValueError("Invalid initial target distance for " + x["id"])
+                self._initial_distance_mm[key] = distance
         if remaining:
             raise ValueError("Missing windows in review HTML")
         self._frames = {}
@@ -197,6 +223,52 @@ class FrameReader:
                 inventory = scene_inventory(names, _text(group.attrs.get("bddl_file_content", "")))
             self._inventories[key] = inventory
         return self._inventories[key]
+
+    def start_context(self, window):
+        """Local geometry for matching and audit, in mm. Never sent to the VLM.
+
+        Use centers at t for both ends of the five-step gain. The phase
+        baseline is the distance to the picked object at observation zero
+        (earliest complete window when reading review-only data).
+        """
+        if not self.info(window)["offsets"]:
+            raise ValueError("Window excluded from VLM review")
+        key = window["source_id"], window["trajectory_id"]
+        if self.review_html is not None:
+            objects, delta = self._review_geometry[window["window_id"]]
+            names = [obj["name"] for obj in objects]
+            relative = np.array([obj["pos"] for obj in objects], dtype=float)
+            gain = np.array([obj["gain"] for obj in objects], dtype=float)
+        else:
+            group = self._files[window["source_id"]]["data/" + window["trajectory_id"]]
+            t = window["window_start"]
+            names = [_text(n) for n in group["object_names"][:]]
+            centers = np.asarray(group["label_evidence/object_positions"][t], dtype=float)
+            start, end = np.asarray(group["obs/ee_pos"][[t, t + 5]], dtype=float)
+            relative = 1000. * (centers - start)
+            delta = 1000. * (end - start)
+            gain = np.linalg.norm(relative, axis=1) - np.linalg.norm(relative - delta, axis=1)
+            if key not in self._initial_distance_mm:
+                idx = names.index(window["trajectory_picked_object_id"])
+                target = np.asarray(group["label_evidence/object_positions"][0, idx], dtype=float)
+                origin = np.asarray(group["obs/ee_pos"][0], dtype=float)
+                if target.shape != (3,) or origin.shape != (3,):
+                    raise ValueError("Invalid initial target geometry for " + window["window_id"])
+                self._initial_distance_mm[key] = float(np.linalg.norm(1000. * (target - origin)))
+        initial = self._initial_distance_mm[key]
+        if (relative.shape != (len(names), 3) or gain.shape != (len(names),)
+                or not np.isfinite(relative).all() or not np.isfinite(gain).all()
+                or delta.shape != (3,) or not np.isfinite(delta).all() or not np.isfinite(initial)
+                or len(set(names)) != len(names)):
+            raise ValueError("Invalid VLM matching geometry for " + window["window_id"])
+        if self.review_html is not None:
+            # HTML rounds path and object coordinates to four decimal places in mm.
+            measured = np.linalg.norm(relative, axis=1) - np.linalg.norm(relative - delta, axis=1)
+            if not np.allclose(gain, measured, atol=.001, rtol=0):
+                raise ValueError("Inconsistent review motion gain for " + window["window_id"])
+        return {"relative_mm": dict(zip(names, relative.round(4).tolist())),
+                "gain_mm": dict(zip(names, gain.round(4).tolist())),
+                "delta_mm": delta.round(4).tolist(), "initial_distance_mm": round(initial, 4)}
 
     def projected_points(self, window, names):
         """Read only the matched start observation for the numbered reference."""

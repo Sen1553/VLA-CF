@@ -46,10 +46,86 @@ class VlmTest(unittest.TestCase):
             return vlm.main([name, "--work-dir", str(self.work), *map(str, args)])
 
     def plan(self, *args):
-        return self.stage("plan", "--preferences-dir", self.v2, *args)
+        return self.stage("plan", "--preferences-dir", self.v2, "--routing", "vlm", *args)
 
     def build(self, *args):
         return self.stage("build", "--output-dir", self.out, *args)
+
+    def test_default_hybrid_only_queries_early_uncertainty_and_merges_sources(self):
+        self._camera_fixture()
+        plan = self.stage("plan", "--preferences-dir", self.v2, "--limit-per-task", 0,
+                          "--mark-candidates", "--start-control", "--reverse-check")
+        self.assertEqual(plan["routing"], "hybrid")
+        self.assertNotEqual(plan["version"], vlm.VERSION)
+        counts = plan["budget"]
+        self.assertEqual(counts["by_phase"], {"early_rule": 21, "near_rule": 28, "early_vlm": 7})
+        self.assertEqual(counts["requests"], 21)
+        self.assertEqual(counts["all_vlm_requests"], 168)
+        with self.assertRaisesRegex(ValueError, "Run label"):
+            self.build()
+        answers = []
+        for j in plan["jobs"]:
+            remote = j["geometry"]["route"] == "vlm"
+            self.assertEqual("reference" in j, remote)
+            if remote:
+                a, b = ("A", "B") if j["a"] == j["picked"] else ("B", "A")
+                choices = (a, b, "tie") if answers else ("tie", "tie", a)
+                answers.extend({"choice": x, "reason": "test"} for x in choices)
+        self.vote.side_effect = answers
+        self.stage("label", "--max-requests", 1)
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            self.build()
+        self.stage("label")
+        self.stage("label")
+        self.assertEqual(self.vote.call_count, 21)
+        for call in self.vote.call_args_list:
+            text = json.dumps(call.args[2])
+            for private in ("delta_mm", "distance_ratio", "geometry", "initial_distance", "picked"):
+                self.assertNotIn(private, text)
+        report = self.build()
+        self.assertEqual(report["decisions"], {"accepted": 55, "tie": 1})
+        self.assertEqual(report["accepted_by"], {"rule": 49, "vlm": 6})
+        self.assertEqual(report["pairing"]["counts"]["instruction_swap_pairs"], 55)
+        self.assertGreater(report["pairing"]["counts"]["cross_trajectory_pairs"], 0)
+        selected = {w["window_id"]: w for w in read_rows(self.out, "windows") if w["selected_for_training"]}
+        mixed = [w for w in selected.values() if set(w["opponent_sources"].values()) == {"rule", "vlm"}]
+        self.assertEqual(len(mixed), 6)
+        for d in read_rows(self.out, "vlm_votes"):
+            self.assertEqual(bool(d["votes"]), d["route"] == "vlm")
+            if d["result"] == "tie":
+                self.assertEqual(len(selected[d["window_id"]]["vlm_opponents"]), 1)
+        self.assertTrue(PairIndex(self.out, "train").pair_rows)
+
+    def test_local_only_without_credentials_or_session(self):
+        with mock.patch.dict(os.environ, {"VLM_API_KEY": ""}):
+            plan = self.stage("plan", "--preferences-dir", self.v2, "--limit-per-task", 1,
+                              "--start-control", "--reverse-check")
+            self.assertEqual(plan["budget"]["rule"], 2)
+            self.assertEqual(plan["budget"]["requests"], 0)
+            self.stage("label")
+            self.assertFalse((self.work / "session.json").exists())
+            self.assertEqual(self.build()["accepted_by"], {"rule": 2})
+        self.vote.assert_not_called()
+
+    def test_hybrid_tampered_route_rejected_before_label(self):
+        plan = self.stage("plan", "--preferences-dir", self.v2, "--limit-per-task", 0)
+        plan["jobs"][0]["geometry"]["route"] = "vlm"
+        (self.work / "plan.json").write_text(json.dumps(plan), encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "routing decision"):
+            self.stage("label")
+        self.vote.assert_not_called()
+
+    def test_original_unrouted_plan_still_labels_all(self):
+        self.plan("--limit-per-task", 1)
+        plan = json.loads((self.work / "plan.json").read_text(encoding="utf8"))
+        del plan["routing"], plan["budget"]
+        for j in plan["jobs"]:
+            del j["start_context"]["initial_distance_mm"], j["start_context"]["delta_mm"]
+        (self.work / "plan.json").write_text(json.dumps(plan), encoding="utf8")
+        self.vote.return_value = {"choice": "tie", "reason": "test"}
+        self.stage("label")
+        self.assertEqual(self.vote.call_count, 2)
+        self.assertEqual(self.build()["decisions"], {"tie": 2})
 
     def _camera_fixture(self, camera_z=1.0):
         with h5py.File(self.src, "r+") as f:
@@ -80,8 +156,8 @@ class VlmTest(unittest.TestCase):
             self.assertEqual(ref["main_sha256"], job["frames"]["0"][0])
             self.assertNotEqual(ref["sha256"], ref["main_sha256"])
             for obj, (x, y) in zip(ref["marker_ids"], ref["pixel_xy"]):
-                self.assertAlmostEqual(x, 63.5 if obj == "milk_1" else 37.9, places=2)
-                self.assertAlmostEqual(y, 63.5, places=2)
+                self.assertAlmostEqual(x, {"milk_1": 63.5, "ketchup_1": 37.9, "salad_dressing_1": 18.7}[obj], places=2)
+                self.assertAlmostEqual(y, 44.3 if obj == "salad_dressing_1" else 63.5, places=2)
             votes = ("A", "B") if job["a"] == job["picked"] else ("B", "A")
             answers.extend({"choice": x, "reason": "evidence"} for x in (*votes, "tie"))
         self.vote.side_effect = answers
@@ -172,12 +248,14 @@ class VlmTest(unittest.TestCase):
                           "milk_1", "ketchup_1", "salad_dressing_1", "split_group", "window_id"):
                 self.assertNotIn(field, text)
             parts = payload["messages"][-1]["content"]
-            # A third object can be listed neutrally but its collection prompt
-            # and original role must not be revealed to the judge.
+            # Even a never-picked object can be a candidate. Its original
+            # role, geometry and the final pick must never reach the judge.
             self.assertIn("salad dressing x 1", parts[0]["text"])
-            self.assertNotIn("pick up the salad dressing", text)
+            self.assertNotIn("relative_mm", text)
+            self.assertNotIn("gain_mm", text)
             n = sum(x["type"] == "image_url" for x in parts)
             j = jobs[i // 3]
+            self.assertEqual("pick up the salad dressing" in text, "salad_dressing_1" in (j["a"], j["b"]))
             self.assertEqual(n, 2 if i % 3 == 2 else 2 * len(j["offsets"]))
             self.assertEqual(json.loads(parts[1]["text"])["A"], j["prompt_b" if i % 3 == 1 else "prompt_a"])
         report = self.build("--max-cross-negatives", 2)
@@ -196,7 +274,10 @@ class VlmTest(unittest.TestCase):
                 data = ds.load_pair(pid)["positive"]["inputs"]
                 self.assertEqual(set(data), {"image", "wrist_image", "state", "actions", "prompt"})
                 self.assertEqual(data["actions"].shape, (5, 7))
-        self.assertEqual(build_report(self.out, None)["labeled"], len(jobs))
+        self.assertEqual(build_report(self.out, None)["labeled"], len({j["window_id"] for j in jobs}))
+        self.assertEqual(report["pairing"]["scenes"]["object_scene"]["split_counts"]["train"]["negative_only_objects"],
+                         ["salad_dressing_1"])
+        self.assertTrue(all("pick_minus_rival_gain_mm" in d for d in read_rows(self.out, "vlm_votes")))
         with self.assertRaises(FileExistsError):
             self.build()
         self.assertEqual(PreferenceDataset(self.v2).manifest["label_version"], "directional_approach_v2")
@@ -210,7 +291,7 @@ class VlmTest(unittest.TestCase):
         self.vote.side_effect = [{"choice": c, "reason": "evidence"} for c in choices]
         self.stage("label")
         report = self.build()
-        self.assertEqual(report["decisions"], {"tie": 2, "unknown": 2, "pick_conflict": 2, "order_disagreement": 2})
+        self.assertEqual(report["decisions"], {"tie": 4, "unknown": 4, "pick_conflict": 4, "order_disagreement": 4})
         self.assertEqual(report["auto_labeled_windows"], 0)
         self.assertEqual(read_rows(self.out, "matches"), [])
         self.assertFalse(PreferenceDataset(self.out).pair_ids())
@@ -243,10 +324,28 @@ class VlmTest(unittest.TestCase):
         self.vote.side_effect = [{"choice": "A" if j["a"] == j["picked"] else "B", "reason": "fixture"}
                                  for j in plan["jobs"]]
         self.stage("label")
-        report = self.build()
-        self.assertEqual(report["paired_windows"], len(plan["jobs"]))
+        report = self.build("--max-cross-negatives", 0)
+        self.assertEqual(report["paired_windows"], len({j["window_id"] for j in plan["jobs"]}))
         self.assertEqual(Counter(p["pair_type"] for p in read_rows(self.out, "pairs")),
                          {"instruction_swap": len(plan["jobs"])})
+
+    def test_single_real_outcome_only_explicit_wins_even_with_high_threshold(self):
+        plan = self.plan("--limit-per-task", 1)
+        self.assertEqual(len(plan["jobs"]), 2)
+        # Approve only the never-picked rival, abstain on the other.
+        self.vote.side_effect = [
+            {"choice": ("A" if j["a"] == j["picked"] else "B")
+             if "salad_dressing_1" in (j["a"], j["b"]) else "tie", "reason": "fixture"}
+            for j in plan["jobs"]]
+        self.stage("label")
+        report = self.build()
+        self.assertEqual(report["pairing"]["active_objects"]["object_scene"], [])
+        self.assertEqual(report["pairing"]["counts"]["instruction_swap_pairs"], 1)
+        self.assertEqual(report["pairing"]["counts"]["cross_trajectory_pairs"], 0)
+        matches = read_rows(self.out, "matches")
+        self.assertEqual(len(matches), 2)
+        self.assertEqual([m["scoring_object_id"] for m in matches if m["match_label"] == 0], ["salad_dressing_1"])
+        self.assertEqual(len(PairIndex(self.out, "train").pair_rows), 1)
 
     def test_excluded_episodes_and_first_close(self):
         with h5py.File(self.src, "r+") as f:
