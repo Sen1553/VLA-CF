@@ -108,6 +108,9 @@ def train(args):
     settings = {key: getattr(args, key) for key in (
         "batch_size", "learning_rate", "weight_decay", "grad_clip", "score_penalty", "seed")}
     settings["steps_per_epoch"] = steps
+    priority = train_index.priority_sampling
+    if priority:
+        settings["pair_sampling"] = {key: priority[key] for key in ("policy", "factors", "max_window_multiplier")}
     if train_index.phase_prior:
         # The preference fingerprint covers the phase prior. Bind the cap
         # separately so that future changes to sampler defaults cannot resume
@@ -140,13 +143,15 @@ def train(args):
         write_json(output / "run.json", dict(identity, epochs_requested=args.epochs,
                    patience=args.patience, jax_version=jax.__version__,
                    devices=[str(device) for device in jax.devices()],
-                   phase_sampling=train_index.phase_sampling, validation_warnings=validation_warnings,
+                   phase_sampling=train_index.phase_sampling, priority_sampling=priority,
+                   validation_warnings=validation_warnings,
                    selection="validation macro_type_target_accuracy; macro_type_target_loss breaks ties",
                    train_pairs=len(train_index.pair_rows), validation_pairs=len(validation_index.pair_rows)))
     if args.resume:
         run = read_json(output / "run.json")
         run.update(model_config=identity["model_config"], epochs_requested=args.epochs, patience=args.patience,
-                   phase_sampling=train_index.phase_sampling, validation_warnings=validation_warnings,
+                   phase_sampling=train_index.phase_sampling, priority_sampling=priority,
+                   validation_warnings=validation_warnings,
                    resume_count=run.get("resume_count", 0) + 1)
         write_json(output / "run.json", run)
     step = make_train_step(config, normalization, args.learning_rate, args.weight_decay,
@@ -158,6 +163,11 @@ def train(args):
     phases = train_index.phase_prior or sorted(phase_mass)
     print("Expected train draws by phase: " + ", ".join(
         "{}={:.1%}".format(phase, phase_mass.get(phase, 0.0)) for phase in phases), flush=True)
+    if priority:
+        for kind, stats in priority["by_type"].items():
+            print("Train draws within {} (base -> expected) ".format(kind) + ", ".join(
+                "{} {:.1%} -> {:.1%}".format(tier, stats["before"][tier], prob)
+                for tier, prob in stats["after"].items()), flush=True)
     for warning in validation_warnings:
         print("WARNING: " + warning, flush=True)
     print("Devices: {}; head parameters: {}".format(jax.devices(),
@@ -197,6 +207,12 @@ def train(args):
             record = {"epoch": epoch, "train_loss": float(np.mean(losses)),
                       "sampled_phase_counts": dict(Counter(train_index.pair_rows[i]["phase"] for i in sampled.flat)),
                       "validation": metrics, "best": improved, "seconds": time.monotonic() - started}
+            if priority:
+                observed = defaultdict(Counter)
+                for i in sampled.flat:
+                    row = train_index.pair_rows[i]
+                    observed[row["pair_type"]][row["sampling"]["tier"]] += 1
+                record["sampled_priority_counts"] = dict(observed)
             with (output / "history.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(record, allow_nan=False) + "\n")
             write_json(output / "validation_metrics.json", metrics)

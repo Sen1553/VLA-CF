@@ -7,25 +7,42 @@ import numpy as np
 
 if __package__:
     from .pick_window_labels import _directional_evidence
+    from .pick_pair_sampling import CLOSE_MM
 else:
     from pick_window_labels import _directional_evidence
+    from pick_pair_sampling import CLOSE_MM
 
 
 # A legacy label CLI must refuse hybrid plans, even if markers are disabled.
-HYBRID_PLAN_VERSION = "hybrid_pick_plan_v1"
+LEGACY_HYBRID_VERSION = "hybrid_pick_plan_v1"
+V2_HYBRID_VERSION = "hybrid_pick_plan_v2"
+HYBRID_PLAN_VERSION = "hybrid_pick_plan_v3"
 
 
-def hybrid_config(manifest):
+def hybrid_config(manifest, version=HYBRID_PLAN_VERSION):
+    return routing_config(manifest["config"]["directional"]["margin_m"], version)
+
+
+def routing_config(margin, version):
     # Same length tolerance as the source index. Phase is relative to each
     # episode's initial reach, so different layouts need no object radii.
-    return {"margin_m": manifest["config"]["directional"]["margin_m"], "near_ratio": 0.6}
+    config = {"margin_m": margin, "near_ratio": 0.6}
+    if version in (V2_HYBRID_VERSION, HYBRID_PLAN_VERSION):
+        config.update(initial_ratio=0.95)
+        if version == HYBRID_PLAN_VERSION:
+            config.update(early_ratio=0.8, close_mm=CLOSE_MM)
+    elif version != LEGACY_HYBRID_VERSION:
+        raise ValueError("Unknown hybrid plan version")
+    return config
 
 
 def route_comparison(job, config):
-    """Reuse V2's five-step evidence for exactly two targets, without lookahead."""
+    """Single comparison before the per-trajectory review selection in route_plan."""
     picked = job["picked"]
     if (picked not in (job["a"], job["b"]) or job["a"] == job["b"]
             or not 0 < config["near_ratio"] < 1
+            or ("initial_ratio" in config and not config["near_ratio"] < config["initial_ratio"] <= 1)
+            or ("early_ratio" in config and not config["near_ratio"] < config["early_ratio"] < config["initial_ratio"])
             or not math.isfinite(config["margin_m"]) or config["margin_m"] <= 0):
         raise ValueError("Invalid hybrid comparison or thresholds")
     rival = job["b"] if picked == job["a"] else job["a"]
@@ -43,22 +60,111 @@ def route_comparison(job, config):
     near = ratio <= config["near_ratio"]
     evidence, reason = _directional_evidence(
         np.zeros(3), delta / 1000., centers / 1000., names, picked, config["margin_m"])
-    # Early conflict with the final pick is also worth independent review.
-    # Never use a later pick alone to resolve a tie or flip an opponent.
-    if not reason:
-        route = "rule"
-    elif near or reason == "insufficient_motion":
-        route = "skip"
-    else:
+    # Plans without an initial_ratio retain the original v1 routing and hashes.
+    phase = "near" if near else "early"
+    if "initial_ratio" in config and ratio >= config["initial_ratio"]:
+        phase = "initial"
+    elif "early_ratio" in config and not near and ratio < config["early_ratio"]:
+        phase = "middle"
+    # V3 starts with a local decision, then explicitly nominates reviews.
+    # Historical jobs retain their old routing and signed fields.
+    route = "rule" if not reason else "skip"
+    if ("early_ratio" not in config and phase == "early"
+            and reason and reason != "insufficient_motion"):
         route = "vlm"
-    result = {"route": route, "phase": "near" if near else "early",
+        if "initial_ratio" in config:
+            # A decisive turn toward the rival contradicts the eventual pick.
+            # Do not ask the VLM to rescue this window or auto-flip its label.
+            _, rival_reason = _directional_evidence(
+                np.zeros(3), delta / 1000., centers / 1000., names, rival, config["margin_m"])
+            if not rival_reason:
+                route = "skip"
+    result = {"route": route, "phase": phase,
               "reason": reason or "directional_agreement", "distance_ratio": round(ratio, 6)}
+    if route == "skip" and "initial_ratio" in config:
+        if reason == "insufficient_motion" or (reason == "undefined_object_direction" and "early_ratio" in config):
+            result["skip_reason"] = reason
+        elif near:
+            result["skip_reason"] = "near_unresolved"
+        elif phase == "initial":
+            result["skip_reason"] = "initial_unresolved"
+        else:
+            result["skip_reason"] = "clear_rival_motion"
     for key, output in (("target_progress", "target_gain_mm"),
                         ("projected_margin_m", "cosine_lead_mm"),
                         ("relative_progress_m", "gain_lead_mm")):
         if key in evidence:
             result[output] = round(1000. * evidence[key], 5)
+    if ("early_ratio" in config and phase != "initial"
+            and reason not in ("insufficient_motion", "undefined_object_direction")):
+        _review_candidate(result, centers, delta, names, config)
     return result
+
+
+def _review_candidate(result, centers, delta, names, config):
+    """Use horizontal evidence to detect potentially misleading 3-D descents."""
+    margin = config["margin_m"]
+    gap = float(np.linalg.norm(centers[1]) - np.linalg.norm(centers[0]))
+    result["start_gap_mm"] = round(gap, 5)
+
+    def evidence(dim, target):
+        return _directional_evidence(np.zeros(dim), delta[:dim] / 1000.,
+                                     centers[:, :dim] / 1000., names, target, margin)
+
+    clear = result["route"] == "rule"
+    rival_clear = not clear and not evidence(3, names[1])[1]
+    xy, xy_reason = evidence(2, names[0])
+    xy_rival = bool(xy_reason) and not evidence(2, names[1])[1]
+    result["xyz_preference"] = "picked" if clear else "rival" if rival_clear else "uncertain"
+    result["xy_preference"] = "picked" if not xy_reason else "rival" if xy_rival else "uncertain"
+    if "relative_progress_m" in xy:
+        result["xy_gain_lead_mm"] = round(1000. * xy["relative_progress_m"], 5)
+
+    # A rival winning in 3-D may be a taller or stacked object. Reopen
+    # that comparison if the arm actually aligns with the pick in XY.
+    if (rival_clear and not xy_reason) or (clear and xy_rival and abs(gap) <= config["close_mm"]):
+        review = "xy_xyz_conflict"
+    elif not clear and not rival_clear:
+        review = "ambiguous_motion"
+    elif result["phase"] == "early" and clear and gap <= config["close_mm"]:
+        review = "early_static_reversal" if gap < 0 else "early_close"
+    else:
+        return
+    result.update(route="vlm", review_reason=review)
+    result.pop("skip_reason", None)
+
+
+def route_plan(jobs, config):
+    """Select one early comparison and one unresolved later comparison per rollout."""
+    decisions = [route_comparison(job, config) for job in jobs]
+    if "early_ratio" not in config:
+        return decisions
+    priority = {"xy_xyz_conflict": 0, "ambiguous_motion": 1,
+                "early_static_reversal": 2, "early_close": 3}
+    winners = {}
+    for i, (job, g) in enumerate(zip(jobs, decisions)):
+        if g["route"] != "vlm" or not job.get("pilot_review_window", True):
+            continue
+        episode, sep, query = job["window_id"].rpartition(":q")
+        if not sep or not episode or not query.isdecimal():
+            raise ValueError("Expected a source:trajectory:qN window ID")
+        key = (job["task"], job["split"], episode, g["phase"] == "early")
+        # No dependence on display order, API votes, or other episodes.
+        rank = (priority[g["review_reason"]], abs(g["start_gap_mm"]), int(query),
+                tuple(sorted((job["a"], job["b"]))))
+        if key not in winners or rank < winners[key][0]:
+            winners[key] = (rank, i)
+    chosen = {i for _, i in winners.values()}
+    for i, g in enumerate(decisions):
+        if g["route"] != "vlm" or i in chosen:
+            continue
+        # A corroborating check on a clear early rule is optional. Unresolved
+        # comparisons never inherit the vote of another frame or opponent.
+        if g["review_reason"] in ("early_close", "early_static_reversal"):
+            g["route"] = "rule"
+        else:
+            g.update(route="skip", skip_reason="other_comparison_selected")
+    return decisions
 
 
 def route_of(job):
@@ -71,7 +177,15 @@ def budget(plan):
     jobs = plan["jobs"]
     counts = Counter(map(route_of, jobs))
     modes = len(plan["modes"])
-    return {"windows": len({j["window_id"] for j in jobs}), "comparisons": len(jobs),
+    extra = {}
+    if plan["version"] in (V2_HYBRID_VERSION, HYBRID_PLAN_VERSION):
+        extra["skip_reasons"] = dict(Counter(j["geometry"].get("skip_reason", j["geometry"]["reason"])
+                                             for j in jobs if route_of(j) == "skip"))
+        extra["vlm_windows"] = len({j["window_id"] for j in jobs if route_of(j) == "vlm"})
+    if plan["version"] == HYBRID_PLAN_VERSION:
+        extra["vlm_reasons"] = dict(Counter(j["geometry"]["review_reason"]
+                                            for j in jobs if route_of(j) == "vlm"))
+    return {**extra, "windows": len({j["window_id"] for j in jobs}), "comparisons": len(jobs),
             "rule": counts["rule"], "vlm": counts["vlm"], "skip": counts["skip"],
             "requests": counts["vlm"] * modes, "all_vlm_requests": len(jobs) * modes,
             "by_phase": dict(Counter(j["geometry"]["phase"] + "_" + route_of(j)

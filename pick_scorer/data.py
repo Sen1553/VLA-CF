@@ -4,7 +4,7 @@ No source HDF5 is opened here. PreferenceDataset validates the JSON index;
 training code can resolve the returned window references when it needs arrays.
 """
 
-from collections import Counter
+from collections import Counter, defaultdict
 import copy
 import json
 import math
@@ -16,6 +16,9 @@ from eval.pick_preference_dataset import PreferenceDataset
 
 
 MAX_WINDOW_MULTIPLIER = 3.0
+MOTION_PRIORITY = "motion_priority_v1"
+TIER_FACTORS = {"reversal": 6.0, "close": 4.0, "standard": 1.0, "weak": 0.5}
+_FLAGS = ("close_start", "static_wrong", "motion_supported", "static_wrong_supported")
 
 
 def _capped_shares(requested, limits, mass):
@@ -47,6 +50,64 @@ def _positive_integer(value, name):
     return int(value)
 
 
+def priority_policy(manifest):
+    policy = manifest.get("pair_sampling")
+    if policy is not None and (policy != MOTION_PRIORITY or manifest.get("sampling_policy") != "task_target_v1"):
+        raise ValueError("Unsupported pair_sampling policy or missing task_target_v1")
+    return policy
+
+
+def validate_priority(pair):
+    meta = pair.get("sampling")
+    if (not isinstance(meta, dict) or not isinstance(meta.get("tier"), str)
+            or meta["tier"] not in TIER_FACTORS
+            or any(type(meta[k]) is not bool for k in _FLAGS if k in meta)
+            or ("start_gap_mm" in meta and (type(meta["start_gap_mm"]) not in (float, int)
+                                             or not math.isfinite(meta["start_gap_mm"])))):
+        raise ValueError("Invalid motion sampling metadata for " + pair["pair_id"])
+
+
+def _priority_weights(pairs, base):
+    """Tilt within (task, pair type, positive target) without changing group mass."""
+    groups = defaultdict(lambda: defaultdict(list))
+    weights = base.copy()
+    for i, p in enumerate(pairs):
+        group = p["task_key"], p["pair_type"], p["positive_target_object"]
+        groups[group][p["positive_window_id"]].append(i)
+        weights[i] *= TIER_FACTORS[p["sampling"]["tier"]]
+    for windows in groups.values():
+        # Sum across rivals before applying the cap so extra negatives cannot
+        # bypass it. Within the window keep the tilted relative probabilities.
+        mass = math.fsum(base[i] for ids in windows.values() for i in ids)
+        limits = dict.fromkeys(windows, MAX_WINDOW_MULTIPLIER * mass / len(windows))
+        requested = {w: math.fsum(weights[i] for i in ids) for w, ids in windows.items()}
+        shares = _capped_shares(requested, limits, mass)
+        for w, ids in windows.items():
+            weights[ids] *= shares[w] / requested[w]
+    return weights
+
+
+def _priority_report(pairs, base, weights, enabled):
+    """Conditional draw probabilities within each type, not raw pair fractions."""
+    by_type = {}
+    for kind in sorted({p["pair_type"] for p in pairs}):
+        ids = [i for i, p in enumerate(pairs) if p["pair_type"] == kind]
+        mass = math.fsum(base[i] for i in ids)
+
+        def exposure(indices):
+            return {"count": len(indices),
+                    "before": math.fsum(base[i] for i in indices) / mass,
+                    "after": math.fsum(weights[i] for i in indices) / mass}
+
+        tiers = {t: exposure([i for i in ids if pairs[i]["sampling"]["tier"] == t]) for t in TIER_FACTORS}
+        flags = {f: exposure([i for i in ids if pairs[i]["sampling"].get(f)]) for f in _FLAGS
+                 if all(f in pairs[i]["sampling"] for i in ids)}
+        by_type[kind] = {key: {t: v[key] for t, v in tiers.items()} for key in ("count", "before", "after")}
+        by_type[kind].update(flags=flags, type_mass=mass)
+    return {"policy": MOTION_PRIORITY, "enabled": enabled, "factors": dict(TIER_FACTORS),
+            "max_window_multiplier": MAX_WINDOW_MULTIPLIER, "by_type": by_type}
+
+
 class PairIndex:
     """Validated references and sampling probabilities for one data split.
 
@@ -58,8 +119,8 @@ class PairIndex:
     Unified indices split mass by task, pair type, positive target, phase,
     positive trajectory, positive window, then individual pair. Legacy indices
     use pair type and (scene, positive target) as the first two levels and
-    divide equally at each level. New indices set phase priorities, subject to
-    an exposure cap per positive window within each type/scene/target.
+    divide equally at each level. Motion priorities tilt training draws only,
+    with a cap per positive window within each task/type/target.
     A trajectory identity includes source_id to avoid conflating demo names in
     different HDF5 files. An empty split has an empty weight vector and cannot be
     sampled; any nonempty split's weights sum to one.
@@ -114,6 +175,14 @@ class PairIndex:
                     or any(row["phase"] not in self.phase_prior for row in self.pair_rows)):
                 raise ValueError("phase_sampling_weights must give a positive finite weight for each paired phase")
         self.sampling_weights = self._sampling_weights()
+        self.priority_sampling = None
+        if priority_policy(self.manifest):
+            for pair in self.pair_rows:
+                validate_priority(pair)
+            base = self.sampling_weights
+            if split == "train":
+                self.sampling_weights = _priority_weights(self.pair_rows, base)
+            self.priority_sampling = _priority_report(self.pair_rows, base, self.sampling_weights, split == "train")
         phase_mass = Counter()
         for row, weight in zip(self.pair_rows, self.sampling_weights):
             phase_mass[row["phase"]] += float(weight)

@@ -13,14 +13,18 @@ import re
 import tempfile
 
 if __package__:
-    from .pick_hybrid import HYBRID_PLAN_VERSION, budget, hybrid_config, route_comparison, route_of
+    from .pick_hybrid import (HYBRID_PLAN_VERSION, LEGACY_HYBRID_VERSION, V2_HYBRID_VERSION, budget,
+                              hybrid_config, route_comparison, route_of, route_plan, routing_config)
+    from .pick_pair_sampling import attach_sampling
     from .pick_preference_dataset import PreferenceDataset
     from .pick_preference_pairs import build_pairs, comparison_catalogs
     from .pick_vlm_api import make_payload, request_vote
     from .pick_vlm_plan import (VERSION, digest, load_frames, load_reference, original, plan_requests,
                                 relative, write_json, write_review)
 else:
-    from pick_hybrid import HYBRID_PLAN_VERSION, budget, hybrid_config, route_comparison, route_of
+    from pick_hybrid import (HYBRID_PLAN_VERSION, LEGACY_HYBRID_VERSION, V2_HYBRID_VERSION, budget,
+                             hybrid_config, route_comparison, route_of, route_plan, routing_config)
+    from pick_pair_sampling import attach_sampling
     from pick_preference_dataset import PreferenceDataset
     from pick_preference_pairs import build_pairs, comparison_catalogs
     from pick_vlm_api import make_payload, request_vote
@@ -38,8 +42,8 @@ def _plan(work):
     ids = [j["id"] for j in plan["jobs"]]
     modes = plan["modes"]
     routing = plan.get("routing", "vlm")
-    expected_version = HYBRID_PLAN_VERSION if routing == "hybrid" else VERSION
-    if (plan["version"] != expected_version or not ids or len(set(ids)) != len(ids)
+    versions = (LEGACY_HYBRID_VERSION, V2_HYBRID_VERSION, HYBRID_PLAN_VERSION) if routing == "hybrid" else (VERSION,)
+    if (plan["version"] not in versions or not ids or len(set(ids)) != len(ids)
             or routing not in ("hybrid", "vlm") or (routing == "hybrid") != ("hybrid" in plan)
             or any(not re.fullmatch("[0-9a-f]{64}", key) for key in ids)
             or any(("reference" in j) != (plan.get("mark_candidates", False) and route_of(j) == "vlm")
@@ -48,10 +52,14 @@ def _plan(work):
             or not modes or modes[0] != "motion" or len(modes) != len(set(modes))
             or set(modes) - {"motion", "reverse", "start"}):
         raise ValueError("Invalid plan or plan version")
-    for job in plan["jobs"]:
-        if ("geometry" in job) != (routing == "hybrid") or (
-                routing == "hybrid" and job["geometry"] != route_comparison(job, plan["hybrid"])):
+    if routing == "hybrid":
+        config = plan["hybrid"]
+        if config != routing_config(config.get("margin_m"), plan["version"]):
+            raise ValueError("Routing configuration disagrees with hybrid plan version")
+        if [j.get("geometry") for j in plan["jobs"]] != route_plan(plan["jobs"], config):
             raise ValueError("Invalid hybrid routing decision")
+    elif any("geometry" in j for j in plan["jobs"]):
+        raise ValueError("Invalid hybrid routing decision")
     if "routing" in plan and plan.get("budget") != budget(plan):
         raise ValueError("Invalid plan request budget")
     return plan
@@ -204,6 +212,23 @@ def _decisions(work, plan, session):
     return [decide(j, votes[j["id"]]) for j in plan["jobs"]]
 
 
+def _replay(plan, manifest, original):
+    """Reclassify an already verified v1 plan without editing its signed jobs or votes."""
+    new = dict(plan, version=V2_HYBRID_VERSION, hybrid=hybrid_config(manifest, V2_HYBRID_VERSION), jobs=[])
+    decisions = []
+    for job, decision in zip(plan["jobs"], original):
+        j = dict(job)
+        j["geometry"] = route_comparison(j, new["hybrid"])
+        if route_of(j) != route_of(job) and route_of(j) != "skip":
+            raise ValueError("Replay would require an unverified label")
+        if route_of(j) != "vlm":
+            j.pop("reference", None)
+        new["jobs"].append(j)
+        decisions.append(decide(j, decision["votes"] if route_of(j) == "vlm" else {}))
+    new["budget"] = budget(new)
+    return new, decisions
+
+
 def _annotate(windows, episodes, decisions, plan, catalogs):
     by_id = {w["window_id"]: w for w in windows}
     tasks = dict(plan.get("episode_tasks", {}))
@@ -318,13 +343,19 @@ def build(args):
     manifest, episodes, windows, fp = original(folder)
     if fp != plan["source_fingerprint"]:
         raise ValueError("Original V2 index changed or mismatched")
-    if "hybrid" in plan and plan["hybrid"] != hybrid_config(manifest):
+    if "hybrid" in plan and plan["hybrid"] != hybrid_config(manifest, plan["version"]):
         raise ValueError("Hybrid thresholds disagree with original V2 index")
+    if args.replay_routing and plan["version"] != LEGACY_HYBRID_VERSION:
+        raise ValueError("--replay-routing requires a completed hybrid_pick_plan_v1 plan")
     counts = budget(plan)
     if counts["requests"] and not (work / "session.json").is_file():
         raise ValueError("Missing VLM session. Run label before build.")
     session = _read(work / "session.json") if counts["requests"] else {"plan_hash": digest(plan)}
     decisions = _decisions(work, plan, session)
+    if args.replay_routing:
+        plan, decisions = _replay(plan, manifest, decisions)
+        print("Offline replay: {} of {} original votes needed. No new requests.".format(
+            plan["budget"]["requests"], counts["requests"]))
     config = manifest["config"]
     catalogs = comparison_catalogs(manifest)
     selected = _annotate(windows, episodes, decisions, plan, catalogs)
@@ -334,7 +365,7 @@ def build(args):
         max_cross_negatives=args.max_cross_negatives, seed=plan["seed"], vlm=True, start_contexts=contexts)
     report = {
         "label_mode": VERSION, "episodes": len(episodes), "candidate_windows": len(windows),
-        "routing": plan.get("routing", "vlm"), "budget": counts,
+        "routing": plan.get("routing", "vlm"), "budget": budget(plan),
         "accepted_by": Counter(d["route"] for d in decisions if d["result"] == "accepted"),
         "mark_candidates": plan.get("mark_candidates", False),
         "scene_inventory": plan.get("scene_inventory", False),
@@ -346,6 +377,12 @@ def build(args):
         "by_task_split": _summary(decisions), "pairing": pair_report,
         "warnings": list(pair_report["warnings"]),
     }
+    if plan["version"] in (V2_HYBRID_VERSION, HYBRID_PLAN_VERSION):
+        info = report["pair_sampling"] = attach_sampling(pairs, matches, plan)
+        manifest["pair_sampling"] = info["policy"]
+        manifest["sampling_criteria"] = {k: v for k, v in info.items() if k != "raw_counts"}
+        if args.replay_routing:
+            report["replay"] = {"original_budget": counts, "new_requests": 0}
     if any(not pair_report["split_counts"][s]["pairs"] for s in ("train", "validation")):
         report["warnings"].append("Training needs both train and validation pairs. This index is audit-only.")
     for source in manifest["sources"]:
@@ -365,6 +402,8 @@ def build(args):
                              mark_candidates=report["mark_candidates"], scene_inventory=report["scene_inventory"],
                              sampling_seed=plan["seed"], limit_per_task=plan["limit_per_task"],
                              media=plan["media"], decisions_hash=digest(decisions), audit="vlm_votes.jsonl"))
+    if plan["version"] in (V2_HYBRID_VERSION, HYBRID_PLAN_VERSION):
+        manifest["vlm"].update(routing_version=plan["version"], replay=bool(args.replay_routing))
     # Publish the validated index together. Do not mutate the V2 directory.
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
@@ -380,7 +419,7 @@ def build(args):
         PreferenceDataset(temp)
         temp.rename(out)
     print("Output:", out)
-    print("Review:", write_review(work, plan, decisions))
+    print("Review:", write_review(work, plan, decisions, replay=args.replay_routing))
     print("Decisions:", dict(report["decisions"]))
     print("Accepted by:", dict(report["accepted_by"]))
     for split, stats in pair_report["split_counts"].items():
@@ -402,8 +441,9 @@ def main(argv=None):
     p.add_argument("--tasks", type=int, nargs="+", help="One-based CF task numbers, e.g. 3 10 for Spatial 03/10")
     p.add_argument("--splits", nargs="+", choices=("train", "validation", "test"), default=["train"])
     p.add_argument("--limit-per-task", type=int, default=25, help="Pilot window cap per task, 0 for all")
-    p.add_argument("--routing", choices=("hybrid", "vlm"), default="hybrid",
-                   help="Default: use VLM only for unresolved early comparisons. vlm sends all comparisons.")
+    p.add_argument("--routing", choices=("hybrid", "hybrid-v2", "vlm"), default="hybrid",
+                   help="Default: early target selection and later uncertainties. hybrid-v2 reproduces v2. "
+                        "vlm sends all comparisons.")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--reverse-check", action="store_true", help="Require agreement under a second A/B order")
     p.add_argument("--start-control", action="store_true", help="Also query the start frame; diagnostic only")
@@ -416,6 +456,8 @@ def main(argv=None):
     p = sub.add_parser("build", help="Offline. Convert completed votes into Scorer indices.")
     p.add_argument("--preferences-dir", type=Path, help="Override location if V2 files have moved")
     p.add_argument("--output-dir", type=Path, required=True)
+    p.add_argument("--replay-routing", action="store_true",
+                   help="Offline only: replay a completed v1 hybrid plan under v2 using verified cached votes")
     p.add_argument("--max-cross-negatives", type=int, default=2,
                    help="Max reciprocal neighbors per window (default 2, 0 for swaps only)")
     p.set_defaults(func=build)

@@ -1,12 +1,12 @@
 # 用几何规则和 VLM 分阶段标注抓取偏好
 
-从 V2 的 `windows.jsonl` 读取完整执行的 5 步窗口。默认 `--routing hybrid` 对每个窗口中的每对目标分别判断。VLM 只处理前段规则难以确认的比较。Scorer 仍然只用起始双视角、评价指令和这一窗的 5 步实际动作。使用 `--state-mode none` 训练时不输入本体状态。
+从 V2 的 `windows.jsonl` 读取完整执行的 5 步窗口。默认 `--routing hybrid` 使用混合标注 v3。每条轨迹最多送审一次早期关键比较和一次中后期疑难比较。Scorer 仍然只用起始双视角、评价指令和这一窗的 5 步实际动作。使用 `--state-mode none` 训练时不输入本体状态。
 
 整个流程分为 `plan`、`label`、`build` 三步。**只有 label 会将场景物体清单、两条候选指令、相对帧序号、双视角 JPEG 和启用的物体编号参考图发送至你配置的服务，可能计费。** 先核查预览和请求数。不要把 API 密钥写进代码、计划文件、终端历史或聊天。
 
 ## 分工和边界
 
-用首次稳定抓起的物体作为候选 i，每个有唯一指令的其他合法实例分别作为 j。取窗口起点到 i 的三维距离，除以该轨迹初始时末端到 i 的距离。比例大于 60% 视为前段，否则视为近物段。60% 是三个套件共用的初始设定，尚未用人工标签校准。每窗独立计算，若末端明显退回，可能重新进入前段。HDF5 使用第 0 帧，复核页使用最早的完整窗口起点。
+用首次稳定抓起的物体作为候选 i，每个有唯一指令的其他合法实例分别作为 j。比例 r 等于窗口起点末端到 i 的三维距离，除以该轨迹初始时末端到 i 的距离。HDF5 使用第 0 帧，复核页使用最早的完整窗口起点。按空间进度逐窗判断，若机械臂退回，可能重新进入前段。95%、80% 和 60% 是三个套件共用的实验设定，尚未用人工标签校准。
 
 将两物体位置固定在窗口起点。令末端五步净位移为 Δ，物体 k 的方向余弦为 cosₖ，接近量 gₖ 为起点距离减终点距离。沿用源 V2 的 `margin_m`（默认 2 mm）。同时满足以下三项即可通过规则。
 
@@ -14,12 +14,50 @@
 - 方向优势 ‖Δ‖ × (cosᵢ − cosⱼ) ≥ 2 mm。
 - 相对接近量 gᵢ − gⱼ ≥ 2 mm。
 
-| 阶段 | 规则通过 | 规则证据不足或与抓取结果冲突 |
+| 阶段 | 主要判断依据 | VLM 的作用 |
 |---|---|---|
-| 前段 | 本地接收 i 优于 j | 仅将这对指令与图像交给 VLM |
-| 近物段 | 本地接收 i 优于 j | 跳过，记录原因 |
+| 起步段 r ≥ 95% | 只接收方向明确的比较 | 跳过共同运动和不明确的起步 |
+| 早期 80% ≤ r < 95% | VLM 决定优先复核的比较，其他明确比较由规则处理 | 每条轨迹最多一次，覆盖规则模糊、判断冲突、距离相近或最近距离排错的关键比较 |
+| 中段 60% < r < 80% | 规则优先 | 中段和近物段合计最多一次，仅复核模糊或冲突的比较 |
+| 近物段 r ≤ 60% | 规则优先 | 与中段共享复核机会 |
 
-只使用结束早于首次闭爪的无接触窗口。多目标抓取、共同前缀、明显静止、未确认重试等仍按原规则排除。几何判断只看这五步，V2 的弱标注不会自动转成强标签。一个窗口可以对 j 由规则通过、对另一候选由 VLM 判断。未通过的比较不会根据其他比较或最终抓取补标。旧计划仍走原来的全部 VLM 流程，若要做全 VLM 对照，在新目录执行 `plan --routing vlm`。
+对三维证据不明确的窗口，也检查交换 i 和 j 后是否符合规则。另将位移和物体方向投影到水平 XY 平面，使用相同判据检查运动方向。发生以下情况时，依次优先复核。
+
+1. 三维判断更支持 j、水平判断更支持 i。反向冲突且两者起始距离差不超过 20 mm 时也复核。水平判据可以发现下降过程中被高度差掩盖的对齐动作。
+2. 三维判断对两侧均无明确优势，且位移和物体方向可用。
+3. 仅早期，规则支持 i 但起始时 j 更近，或 i 只近了 20 mm 以内。
+
+同优先级先选择起始距离差绝对值较小的比较，再选较早的查询。未入选的模糊或冲突比较跳过，已明确通过规则的普通早期比较可以保留。送审后只使用该次 VLM 判断，平局、看不清、换序不一致或与最终抓取冲突均不接收，不回退到原规则。每个判断只覆盖自己的窗口和对手。若 VLM 接受但三维运动不支持，训练采样仍降权。
+
+只使用结束早于首次闭爪的无接触窗口。多目标抓取、共同前缀、明显静止、未确认重试等仍按原规则排除。几何判断只看这五步，V2 的弱标注不会自动转成强标签。一个窗口可以对 j 由规则通过、对另一候选由 VLM 判断。未通过的比较不会根据其他比较或最终抓取补标。旧计划按原版本处理。若要做全 VLM 对照，在新目录执行 `plan --routing vlm`。
+
+## 旧计划兼容与离线重放
+
+打算使用 v3 时直接进入第 1 节，在新目录执行 plan。v3 会选择以前未投票的窗口，不能仅凭旧票得到完整结果。保留旧版 plan 可以继续原有的 label 和 build。新建对照计划可用 `--routing hybrid-v2`。
+
+已完成 `hybrid_pick_plan_v1` 的用户可在仓库根目录直接离线重放。无需密钥、仿真环境和 π0.5。以下示例复用每个任务 10 窗的三个旧计划。为输出选择没有使用过的目录。
+
+```bash
+ROOT=datasets/libero_cf_pick
+OLD="$ROOT/hybrid_trial_10"
+NEW="$ROOT/hybrid_trial_10_v2"
+for SUITE in object ood spatial
+do
+  python eval/build_vlm_preferences.py build \
+    --work-dir "$OLD/$SUITE" --replay-routing \
+    --output-dir "$NEW/${SUITE}_preferences" || break
+done
+```
+
+三次 build 均成功后，合并查看 `report.json` 的 `priority_sampling.by_type`。
+
+```bash
+python -m pick_scorer.holdout \
+  --preferences-dirs "$NEW/object_preferences" "$NEW/ood_preferences" "$NEW/spatial_preferences" \
+  --output-dir "$NEW/combined"
+```
+
+重放先校验原计划、源索引、投票和请求签名，仅复用已验证的判断。在旧工作目录生成单独的 `review_v2.html`，新报告中的 `budget.requests` 是采用 v2 分工时的理论请求数，实际新增量见 `replay.new_requests`。仅含 train 的试验数据只能用于审计。新版计划直接 build，无需重放。
 
 ## 1. 本地准备试验
 
@@ -31,7 +69,7 @@ source libero-cf-3820/bin/activate
 
 ROOT=datasets/libero_cf_pick
 V2="$ROOT/window_review_v2"
-PILOT="$ROOT/hybrid_v1"
+PILOT="$ROOT/hybrid_v3"
 ```
 
 Object、Spatial、OOD 共用同一套命令。现有 9 个任务可以复用采集的 HDF5 和 `window_review_v2` 索引。旧计划可以直接重新 build，但只包含当时已投过票的比较。要扩大候选范围请在新目录执行 plan，新计划不会自动复用旧版投票。若后续处理 OOD 02、03、08、15，先用新版 [V2 脚本](build_pick_preferences.md)从原 HDF5 重建这些任务的旧索引，以解析被替换的参照物。
@@ -41,15 +79,15 @@ Object、Spatial、OOD 共用同一套命令。现有 9 个任务可以复用采
 ```bash
 python eval/build_vlm_preferences.py plan \
   --preferences-dir "$V2/object" --splits train validation test --limit-per-task 25 \
-  --work-dir "$PILOT/object" --mark-candidates --start-control
+  --work-dir "$PILOT/object" --mark-candidates
 
 python eval/build_vlm_preferences.py plan \
   --preferences-dir "$V2/ood" --splits train validation test --limit-per-task 25 \
-  --work-dir "$PILOT/ood" --mark-candidates --start-control
+  --work-dir "$PILOT/ood" --mark-candidates
 
 python eval/build_vlm_preferences.py plan \
   --preferences-dir "$V2/spatial" --splits train validation test --limit-per-task 25 \
-  --work-dir "$PILOT/spatial" --mark-candidates --start-control
+  --work-dir "$PILOT/spatial" --mark-candidates
 ```
 
 `--tasks` 使用从 1 开始的 BDDL 任务编号，例如 Object 04 填 4。省略时处理该目录中符合条件的所有任务。打开 `$PILOT/object/preview.html` 核对阶段、几何证据、编号和指令。跨机器查看时一同复制同级 `frames/` 目录。终端与 `plan.json` 的 `budget.requests` 给出待投票总次数，包含对照，不含重试。若为 0，跳过密钥设置和 label，直接 build。
@@ -67,18 +105,18 @@ python eval/build_vlm_preferences.py plan \
 - 仅送 VLM 的比较需要编号图。画面外、相机后方或投影点太近的比较会跳过，原因写入 `plan.json` 的 `skipped_references`。缺少相机、物体或位姿等必要数据时会明确报错。投影不能判断遮挡。建议先检查两个瓶子、盒上黑碗和多个同类碗的引线端点。遮挡使物体身份无法确认时，标注规则要求返回 `unknown`。
 - 旧的复核 HTML 仅含相对位置，无法可靠重建绝对投影。`--review-html` 仅适用于不带编号的对照实验，与 `--mark-candidates` 互斥。省略两者时直接从 HDF5 生成不带编号的计划。
 
-| 每任务 25 窗，合计三个划分 | 比较 | 规则通过 | 送 VLM | 跳过 | 含起始帧对照的请求 |
+| 九任务全量，投影检查前 | 比较 | 规则通过 | 送 VLM | 跳过 | 含起始帧对照的请求 |
 |---|---:|---:|---:|---:|---:|
-| Object | 375 | 303 | 59 | 13 | 118 |
-| OOD | 225 | 166 | 28 | 31 | 56 |
-| Spatial | 225 | 185 | 23 | 17 | 46 |
-| 合计 | 825 | 654 | 110 | 61 | 220 |
+| train | 7,730 | 6,362 | 302 | 1,066 | 604 |
+| validation | 1,029 | 843 | 44 | 142 | 88 |
+| test | 2,290 | 1,857 | 97 | 336 | 194 |
+| 合计 | 11,049 | 9,062 | 443 | 1,544 | 886 |
 
-上表是原 V2 数据在投影检查前的抽样情况。实际请求数以 plan 输出为准。`budget.all_vlm_requests` 是将计划内全部比较都发给 VLM 的理论值。打开每个工作目录的 `preview.html`，核对两条指令、目标身份和时间顺序。先用自己的判断记录 A、B、tie 或 unknown，再看 VLM 的投票。不要用最终抓起哪个物体作为所有窗口的人工真值。
+上表使用 `window_review_v2` 的复核页、全部 2,949 个候选窗口和 `--limit-per-task 0` 估算。上面的 25 窗命令只抽取一部分，实际请求数以 plan 输出为准。`budget.all_vlm_requests` 是将计划内全部比较都发给 VLM 的理论值。打开每个工作目录的 `preview.html`，核对两条指令、目标身份和时间顺序。先用自己的判断记录 A、B、tie 或 unknown，再看 VLM 的投票。不要用最终抓起哪个物体作为所有窗口的人工真值。
 
-- 默认 `--splits train`、`--limit-per-task 25`。抽查时按划分、实际对象和 V2 保留情况轮换，优先选择距首次闭爪 11–30 步的窗口。抽查样本不代表总体分布。
+- 默认 `--splits train`、`--limit-per-task 25`。v3 小试验先计算完整候选路由，再在每个任务的各划分内按早期、中段、近物送审窗口和本地窗口的数量比例分配名额。小样本存在取整误差，个别任务可能没有送审窗口。选中窗口留有 `pilot_review_window` 标记，避免全量中未被选中的疑难比较因抽样而自动升级。复核页勾选“只看交给 VLM 的比较”，可查看每次送审的起止图像和阶段证据。
 - 主判断看到相对时刻 0 和 +5 的主视角与腕部画面。只有相邻窗口也合格时才补充 −5、+10 上下文。要求动作和上下文均在首次闭爪之前，避免直接看到抓取结果。
-- `--start-control` 每个交给 VLM 的比较增加一次仅看 0 时刻双视角及同一编号图的诊断，不影响训练标签。省略可减少调用。该诊断仅覆盖送审的前段窗口。
+- `--start-control` 每个交给 VLM 的比较增加一次仅看 0 时刻双视角及同一编号图的诊断，不影响训练标签。省略可减少调用。该诊断仅覆盖送审的比较。
 - `--reverse-check` 每个交给 VLM 的比较增加一次多帧请求，交换 A 和 B 顺序，必须两次选择同一物体才接受。两个选项可叠加。
 - 若有 K 个具有唯一指令的合法实例，每窗比较该轨迹首次稳定抓起的实例与另外 K−1 个实例。即使某物体从未被抓过，也可以进入比较。请求次数为实际交给 VLM 的比较次数乘以启用的模式数，另计可能的失败重试。
 
@@ -102,7 +140,7 @@ python eval/build_vlm_preferences.py label \
   --work-dir "$WORK" --max-requests 2
 ```
 
-先检查第一个窗口的多帧与首帧结果。终端打印选择，`$WORK/votes/` 下有每次的 JSON 选择和简短理由。服务应返回这样的 JSON。
+先检查前两个判断。终端打印选择，`$WORK/votes/` 下有每次的 JSON 选择和简短理由。仅在建计划时启用 `--start-control` 才有首帧对照。服务应返回这样的 JSON。
 
 ```json
 {"choice":"A","reason":"The gripper shifts toward the first bottle while moving away from the other one."}
@@ -147,6 +185,8 @@ python eval/build_vlm_preferences.py build \
 
 三个目录都完成 build 后按 [跨套件训练和整任务留出](../pick_scorer/holdout.md) 操作。先选定留出任务，再导出联合特征。训练前核对报告中 train、validation 和 test 的独立初态数与两类偏好对数量。仅含换指令对的任务无法评估跨轨迹排序。要增加标注规模，可在新的 PILOT 目录提高每任务窗口数，设为 0 会计划全部可用窗口。
 
-九任务全量无编号离线预览有 2,949 个候选窗口、11,049 个比较。规则通过 9,202 个，另有 1,495 个交给 VLM、352 个跳过。开启首帧对照时计划请求从 22,098 降至 2,990。该统计只衡量请求量，未验证标签准确率。建议按任务、阶段和来源抽查，并在留出任务上做动作消融。
+新混合计划及 v1 重放会在 `pairs.jsonl` 的 `sampling` 中记录几何证据。换指令时，比较同一窗口到两个物体的距离。跨轨迹时，比较两个窗口各自到同一指令目标的距离。令 `start_gap_mm` 为负侧起始距离减正侧起始距离。绝对值 ≤ 20 mm 记为起点距离接近，负值表示按最近距离会排错。这两个诊断可重叠。
+
+正侧需至少接近 2 mm，投影和接近量都领先至少 2 mm 才有强运动证据。换指令对中，VLM 也可确认两个优势都为正但未达阈值的弱证据。跨轨迹还要求双方相对各自对手的两项优势均为正。起步段仍有其他候选未区分时，保留已通过的比较并降低抽样频率。分档与抽样详见 [Scorer 说明](../pick_scorer/README.md)。以上统计只衡量数据和请求量，仍需按任务、阶段和来源抽查标签，并在留出任务上做动作消融。
 
 Object 01 与 Spatial 13 在训练划分的首次闭爪前各只有一种可提交行为，OOD 13 的验证划分没有可提交窗口。应分别报告各任务的样本覆盖。偏好对数量包含相同窗口的复用，不能当作独立轨迹数量。

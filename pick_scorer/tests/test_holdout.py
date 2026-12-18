@@ -115,6 +115,26 @@ class HoldoutTest(unittest.TestCase):
         self.assertEqual(len(PairIndex(self.out, "train").matches), 2)
         self.assertEqual(len(PairIndex(self.out, "test").pair_rows), 2)
 
+    def test_motion_priority_survives_merge_and_mixed_policies_are_rejected(self):
+        inputs = [self.index("obj", OBJECT), self.index("spatial", SPATIAL)]
+        for i, directory in enumerate(inputs):
+            manifest = directory / "manifest.json"
+            config = json.loads(manifest.read_text(encoding="utf-8"))
+            config.update(sampling_policy="task_target_v1", pair_sampling="motion_priority_v1")
+            manifest.write_text(json.dumps(config), encoding="utf-8")
+            pairs = read_jsonl(directory / "pairs.jsonl")
+            write_rows(directory / "pairs.jsonl", (dict(row, sampling={"tier": "close"}) for row in pairs))
+            if i == 0:
+                with self.assertRaisesRegex(ValueError, "pair_sampling"):
+                    combine(inputs, self.out)
+                self.assertFalse(self.out.exists())
+        report = combine(inputs, self.out, [SPATIAL])
+        self.assertEqual(report["pair_sampling"], "motion_priority_v1")
+        self.assertTrue(PairIndex(self.out, "train").priority_sampling["enabled"])
+        test = PairIndex(self.out, "test")
+        self.assertFalse(test.priority_sampling["enabled"])
+        self.assertTrue(all(p["sampling"]["tier"] == "close" for p in test.pair_rows))
+
     def test_joint_without_holdout_preserves_splits_and_protects_source_test(self):
         inputs = [self.index("obj", OBJECT), self.index("spatial", SPATIAL, "test")]
         report = combine(inputs, self.out)

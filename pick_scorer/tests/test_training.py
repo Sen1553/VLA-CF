@@ -168,6 +168,29 @@ class TrainingIntegrationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "lacks"):
             cache.require_index(PairIndex(self.preferences, "test"))
 
+    def test_motion_sampling_logged_for_train_draws_and_checkpoint(self):
+        manifest = self.preferences / "manifest.json"
+        config = json.loads(manifest.read_text(encoding="utf-8"))
+        config.pop("phase_sampling_weights", None)
+        config.update(sampling_policy="task_target_v1", pair_sampling="motion_priority_v1")
+        manifest.write_text(json.dumps(config), encoding="utf-8")
+        path = self.preferences / "pairs.jsonl"
+        pairs = read_jsonl(path)
+        path.write_text("".join(json.dumps(dict(p, sampling={"tier": "close" if i % 3 else "standard"}))
+                                + "\n" for i, p in enumerate(pairs)), encoding="utf-8")
+        synthetic_cache(self.preferences, self.features)
+        index = PairIndex(self.preferences, "train")
+        self.run_training(self.args)
+        output = self.args.output_dir
+        run = json.loads((output / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(run["priority_sampling"], index.priority_sampling)
+        checkpoint = load_checkpoint(output / "last.npz")[2]
+        self.assertEqual(checkpoint["training_config"]["pair_sampling"]["factors"],
+                         index.priority_sampling["factors"])
+        history = read_jsonl(output / "history.jsonl")[0]
+        counts = history["sampled_priority_counts"]
+        self.assertEqual(sum(sum(tiers.values()) for tiers in counts.values()), 8)
+
     def test_train_checkpoint_resume_and_explicit_evaluation(self):
         status = self.run_training(self.args)
         self.assertFalse(status["test_evaluated"])

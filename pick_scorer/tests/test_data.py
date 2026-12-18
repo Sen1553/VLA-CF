@@ -144,6 +144,79 @@ class PairIndexTest(unittest.TestCase):
         self.fixture.write()
         return PairIndex(self.fixture.directory, "train")
 
+    def priority_index(self, split="train"):
+        self.fixture.manifest.update(sampling_policy="task_target_v1", pair_sampling="motion_priority_v1")
+        for row in self.fixture.windows:
+            row.setdefault("task_key", "task1")
+        self.fixture.write()
+        return PairIndex(self.fixture.directory, split)
+
+    def test_motion_priority_preserves_task_type_target_mass_and_reports_exposure(self):
+        f = self.fixture
+        a = f.window("a")
+        b = f.window("b", target="object_b")
+        other = f.window("other")
+        other["task_key"] = "task2"
+        for tier in ("standard", "weak", "close", "reversal"):
+            f.pair(tier, a)["sampling"] = {"tier": tier, "static_wrong_supported": tier == "reversal"}
+        f.pair("b", b)["sampling"] = {"tier": "standard", "static_wrong_supported": False}
+        f.pair("other", other)["sampling"] = {"tier": "close", "static_wrong_supported": False}
+        f.pair("cross", a, b, "cross_trajectory")["sampling"] = {"tier": "weak"}
+        index = self.priority_index()
+        weights = self.weights_by_id(index)
+        self.assertEqual((weights["b"], weights["other"], weights["cross"]), (.125, .5, .25))
+        for tier, factor in {"standard": 1, "weak": .5, "close": 4, "reversal": 6}.items():
+            self.assertAlmostEqual(weights[tier], .125 * factor / 11.5)
+        stats = index.priority_sampling["by_type"]["instruction_swap"]
+        self.assertAlmostEqual(stats["before"]["reversal"], .125 / 4 / .75)
+        self.assertAlmostEqual(stats["after"]["reversal"], weights["reversal"] / .75)
+        self.assertEqual(stats["flags"]["static_wrong_supported"]["after"], stats["after"]["reversal"])
+        self.assertEqual(stats["count"]["close"], 2)
+        json.dumps(index.priority_sampling, allow_nan=False)
+        self.assertTrue(all(match["label_weight"] == 1.0 for match in index.matches.values()))
+
+    def test_motion_priority_caps_total_window_mass_and_boosts_cross_trajectory(self):
+        f = self.fixture
+        negative = f.window("negative", target="object_b")
+        rare = f.window("rare")
+        for i in range(4):
+            other = f.window("other_{}".format(i), target="object_b")
+            f.pair("rare_{}".format(i), rare, other, "cross_trajectory")["sampling"] = {"tier": "reversal"}
+        for i in range(9):
+            name = "normal_{}".format(i)
+            f.pair(name, f.window(name), negative, "cross_trajectory")["sampling"] = {"tier": "standard"}
+        index = self.priority_index()
+        stats = index.priority_sampling["by_type"]["cross_trajectory"]
+        self.assertAlmostEqual(stats["before"]["reversal"], .1)
+        self.assertAlmostEqual(stats["after"]["reversal"], .3)
+        self.assertTrue(np.all(index.sampling_weights > 0))
+        draws = index.make_batch_indices(64, 500, 7)
+        self.assertAlmostEqual(np.mean(draws < 4), .3, delta=.02)
+
+    def test_motion_priority_disabled_for_validation_and_test(self):
+        f = self.fixture
+        for split in ("validation", "test"):
+            for tier in ("reversal", "weak"):
+                name = split + tier
+                f.pair(name, f.window(name, split=split))["sampling"] = {"tier": tier}
+            index = self.priority_index(split)
+            self.assertFalse(index.priority_sampling["enabled"])
+            np.testing.assert_array_equal(index.sampling_weights, [.5, .5])
+        self.assertEqual(self.priority_index().priority_sampling["by_type"], {})
+
+    def test_motion_priority_rejects_invalid_policy_and_invalid_evidence(self):
+        f = self.fixture
+        pair = f.pair("first", f.window("first"))
+        for value in (None, {}, {"tier": "bogus"}, {"tier": "close", "start_gap_mm": float("nan")},
+                      {"tier": "standard", "close_start": 1}):
+            pair["sampling"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "sampling"):
+                self.priority_index()
+        f.manifest["pair_sampling"] = "future"
+        f.write()
+        with self.assertRaisesRegex(ValueError, "pair_sampling"):
+            PairIndex(f.directory, "train")
+
     def test_phase_prior_preserves_type_and_target_balance_over_available_phases(self):
         fixture = self.fixture
         for phase in ("target_selection", "approach", "pregrasp", "grasp"):

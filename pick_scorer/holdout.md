@@ -7,7 +7,7 @@
 下面的例子以 Spatial 10 为留出任务。将 `PILOT` 设为三个偏好目录的上级目录。
 
 ```bash
-PILOT=datasets/libero_cf_pick/hybrid_v1
+PILOT=datasets/libero_cf_pick/hybrid_v3
 PREF="$PILOT/holdout_spatial10"
 
 python -m pick_scorer.holdout \
@@ -21,6 +21,7 @@ python -m pick_scorer.holdout \
 - 按 `split_group_id` 保护相同的源场景和初态。若有冲突，依次优先保留 test、validation、train。偏好对任一侧涉及受保护初态，就剔除较低优先级的整对。OOD 05、OOD 13、Spatial 13 在当前数据里共享一批初态，单独留出其中一个可能同时减少其余两个的训练样本。
 - `report.json` 给出逐任务配对数、共享初态剔除数及各划分的初态、轨迹、窗口和偏好对统计。开始训练前确认 train、validation、test 都有偏好对。检查各划分的 `cross_by_task`，它列出实际提供跨轨迹对的任务和数量。零个跨轨迹对时只能检查换指令排序。
 - 输出是新的训练索引，沿用原始 HDF5，保留父索引路径、指纹与 `original_split`。切换留出任务时使用新的索引、特征文件和训练目录。
+- 混合 v2 和 v3 索引均保留 `motion_priority_v1`，合并时需各套件使用相同采样策略。建议同一实验使用同一版本的标注计划。合并报告中 `priority_sampling.by_type` 给出最终训练集的期望抽样分布。查看每种偏好的 `flags.close_start` 及 `flags.static_wrong_supported` 即可比较调整前后的占比。
 
 ## 2. 导出特征并训练同一个 Scorer
 

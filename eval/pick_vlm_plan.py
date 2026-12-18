@@ -12,7 +12,7 @@ import re
 import tempfile
 
 if __package__:
-    from .pick_hybrid import HYBRID_PLAN_VERSION, budget, hybrid_config, route_comparison, route_of
+    from .pick_hybrid import HYBRID_PLAN_VERSION, V2_HYBRID_VERSION, budget, hybrid_config, route_of, route_plan
     from .pick_preference_dataset import PreferenceDataset
     from .pick_preference_pairs import comparison_catalogs
     from .pick_vlm_camera import ProjectionError
@@ -21,7 +21,7 @@ if __package__:
     from .pick_vlm_scene import inventory_text
     from .pick_window_labels import DIRECTIONAL_VERSION
 else:
-    from pick_hybrid import HYBRID_PLAN_VERSION, budget, hybrid_config, route_comparison, route_of
+    from pick_hybrid import HYBRID_PLAN_VERSION, V2_HYBRID_VERSION, budget, hybrid_config, route_of, route_plan
     from pick_preference_dataset import PreferenceDataset
     from pick_preference_pairs import comparison_catalogs
     from pick_vlm_camera import ProjectionError
@@ -72,7 +72,7 @@ def _targets(manifest):
     return {scene: sorted(catalog) for scene, catalog in comparison_catalogs(manifest).items()}
 
 
-def _sample(rows, limit, seed):
+def _sample(rows, limit, seed, *, prefer_approach=True):
     """Round-robin over actual outcomes and V2 keep/skip strata for an audit."""
     if not limit or len(rows) <= limit:
         return rows
@@ -84,7 +84,8 @@ def _sample(rows, limit, seed):
     rng.shuffle(groups)
     for pool in pools.values():
         rng.shuffle(pool)
-        pool.sort(key=lambda r: 11 <= r["steps_to_close"] <= 30)
+        if prefer_approach:
+            pool.sort(key=lambda r: 11 <= r["steps_to_close"] <= 30)
     selected = []
     while len(selected) < limit:
         for key in groups:
@@ -92,6 +93,44 @@ def _sample(rows, limit, seed):
                 selected.append(pools[key].pop())
                 if len(selected) == limit:
                     break
+    return selected
+
+
+def _pilot(rows, limit, seed, reader, lookup, targets, config):
+    """Stratify the pilot from the full routing, without decoding every video.
+
+    A random handful of windows usually comes from different trajectories.
+    Applying the two reviews per trajectory after sampling would therefore
+    overestimate costs and promote near-duplicates excluded in the full run.
+    """
+    candidates = []
+    for r in rows:
+        r["start_context"] = reader.start_context(lookup[r["window_id"]])
+        candidates.extend(dict(r, a=r["picked"], b=other)
+                          for other in targets[r["variant"]] if other != r["picked"])
+    phases = {j["window_id"]: g["phase"] for j, g in zip(candidates, route_plan(candidates, config))
+              if g["route"] == "vlm"}
+    # Keep the original pilot's split allocation. Stratify separately inside
+    # each split, with no validation/test geometry affecting training choices.
+    sizes = Counter(r["split"] for r in _sample(rows, limit, seed))
+    selected = []
+    for split, size in sizes.items():
+        pools = defaultdict(list)
+        for r in rows:
+            if r["split"] == split:
+                phase = phases.get(r["window_id"], "local")
+                r["pilot_review_window"] = phase != "local"
+                pools[phase].append(r)
+        # Largest remainders allocate the exact sample size across phases.
+        total = sum(map(len, pools.values()))
+        shares = {p: size * len(pool) for p, pool in pools.items()}
+        counts = {p: n // total for p, n in shares.items()}
+        order = sorted(pools, key=lambda p: (-(shares[p] % total), p))
+        for p in order[:size - sum(counts.values())]:
+            counts[p] += 1
+        for p, n in counts.items():
+            if n:
+                selected.extend(_sample(pools[p], n, seed, prefer_approach=False))
     return selected
 
 
@@ -198,9 +237,9 @@ def load_frames(work, item):
     return frames
 
 
-def write_review(work, plan, decisions=None):
+def write_review(work, plan, decisions=None, *, replay=False):
     """Local blind review, with optional offline post-judgment evidence."""
-    filename = work / ("review.html" if decisions is not None else "preview.html")
+    filename = work / ("review_v2.html" if replay else "review.html" if decisions is not None else "preview.html")
     with filename.open("w", encoding="utf-8") as f:
         f.write("""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>VLM · 动作偏好复核</title>
@@ -212,8 +251,18 @@ aside{background:#e7f5f2;border-radius:6px;padding:5px}p{margin:6px 0}small{over
 <h1>同一动作，两条指令</h1><p>只评价绿色的 0 → +5 步。每列上方为主视角，下方为腕部视角。
 两侧灰色时刻仅提供上下文。判断 A、B、两者无明显优势或无法判断。</p>""")
         if "hybrid" in plan:
+            counts = budget(plan)
             f.write("<p>共 {comparisons} 个比较，规则通过 {rule} 个，交给 VLM {vlm} 个，"
-                    "跳过 {skip} 个。计划请求 {requests} 次，含已启用的对照。</p>".format(**budget(plan)))
+                    "跳过 {skip} 个。计划请求 {requests} 次，含已启用的对照。</p>".format(**counts))
+            if "vlm_reasons" in counts:
+                phases = counts["by_phase"]
+                f.write("<p>VLM 复核　早期 {} 个 · 中段 {} 个 · 近物段 {} 个</p>".format(
+                    *(phases.get(k + "_vlm", 0) for k in ("early", "middle", "near"))))
+                if counts["vlm"]:
+                    f.write('<style>#only-vlm:checked ~ article.local{display:none}</style>'
+                            '<input type="checkbox" id="only-vlm"><label for="only-vlm">只看交给 VLM 的比较</label>')
+            if replay:
+                f.write("<p>离线回放旧计划，所有采用的投票均来自原缓存，没有新增请求。</p>")
         if plan.get("scene_inventory"):
             f.write("""<style>.scene{margin:10px 0 16px;background:#f2f6fa;padding:12px;border-radius:9px}
 .scene p{display:flex;flex-wrap:wrap;align-items:center;gap:6px}.scene span{padding:2px 8px;
@@ -225,7 +274,7 @@ border:1px solid #d6e1e9;border-radius:6px;background:white}.scene small{color:#
 @media(max-width:620px){.ref{display:block}.ref img{max-width:320px}}</style>
 <p>编号图只用于识别物体，取自第 0 步主视角。点击可放大核对指示点。下方是原始双视角画面。</p>""")
         for i, job in enumerate(plan["jobs"], 1):
-            f.write("<article><b>#{}</b>".format(i))
+            f.write('<article{}><b>#{}</b>'.format(' class="local"' if route_of(job) != "vlm" else "", i))
             if "inventory" in job:
                 f.write('<div class="scene">')
                 for k, label in (("objects", "场景物体"), ("fixtures", "固定设施")):
@@ -258,12 +307,23 @@ border:1px solid #d6e1e9;border-radius:6px;background:white}.scene small{color:#
             f.write("</section>")
             if "geometry" in job:
                 g = job["geometry"]
-                phase = {"early": "前段", "near": "近物段", "undefined": "阶段未知"}[g["phase"]]
+                phase = {"initial": "起步段", "early": "早期接近", "middle": "中段接近", "near": "近物段",
+                         "undefined": "阶段未知"}[g["phase"]]
                 route = {"rule": "规则通过", "vlm": "交给 VLM", "skip": "跳过"}[route_of(job)]
                 f.write("<details><summary>查看阶段和几何证据</summary><p>{} · {} · {}</p>".format(
                     phase, route, escape(g["reason"])))
                 if "distance_ratio" in g:
-                    f.write("<p>当前距离为初始距离的 {:.1%}</p>".format(g["distance_ratio"]))
+                    f.write("<p>当前距离为初始距离的 {:.2%}</p>".format(g["distance_ratio"]))
+                if "skip_reason" in g:
+                    f.write("<p>跳过原因　{}</p>".format(escape(g["skip_reason"])))
+                if "review_reason" in g:
+                    f.write("<p>复核候选原因　{}</p>".format(escape(g["review_reason"])))
+                if "xy_preference" in g:
+                    labels = {"picked": "最终抓取物", "rival": "另一候选", "uncertain": "不明确"}
+                    f.write("<p>水平判断　{} · 三维判断　{} · 起始距离差（另一候选减最终抓取物）{:+.1f} mm</p>".format(
+                        labels[g["xy_preference"]], labels[g["xyz_preference"]], g["start_gap_mm"]))
+                    if "xy_gain_lead_mm" in g:
+                        f.write("<p>水平接近量优势 {:.2f} mm</p>".format(g["xy_gain_lead_mm"]))
                 if "target_gain_mm" in g:
                     f.write("<p>稳定抓取物体相对另一候选的证据（毫米）</p>"
                             "<p>目标接近量 {target_gain_mm:.2f} · 余弦投影优势 {cosine_lead_mm:.2f}"
@@ -300,13 +360,51 @@ def plan_requests(args):
             r["reason"] for r in plan["skipped_references"])))
     print("Planned {windows} windows, {comparisons} comparisons: {rule} rule, {vlm} VLM, {skip} skipped."
           " {requests} requests including controls. No network calls.".format(**plan["budget"]))
+    if plan["budget"].get("skip_reasons"):
+        print("Skipped:", plan["budget"]["skip_reasons"])
+    if "vlm_reasons" in plan["budget"]:
+        print("VLM by phase:", {k: n for k, n in plan["budget"]["by_phase"].items() if k.endswith("_vlm")})
+        print("VLM reasons:", plan["budget"]["vlm_reasons"])
     print("Review:", work / "preview.html")
     return plan
 
 
+def _route_and_mark(jobs, hybrid, reader, lookup, work, skipped, mark):
+    """Retry selection on the remaining comparisons if a marker cannot be drawn."""
+    while jobs:
+        if hybrid:
+            for job, g in zip(jobs, route_plan(jobs, hybrid)):
+                job["geometry"] = g
+        if not mark:
+            break
+        failed = set()
+        for job in jobs:
+            if route_of(job) != "vlm" or "reference" in job:
+                continue
+            a, b = job["a"], job["b"]
+            w = lookup[job["window_id"]]
+            main = job["frames"]["0"][0]
+            try:
+                points = reader.projected_points(w, [a, b])
+                ref = render_reference(_load_image(work, main), *points)
+            except (ProjectionError, MarkerError) as exc:
+                failed.add(job["id"])
+                skipped.append({"window_id": job["window_id"], "a": a, "b": b, "reason": exc.code})
+                continue
+            job["reference"] = {
+                "sha256": _store_url(work / "frames", ref), "main_sha256": main,
+                "marker_ids": [a, b], "pixel_xy": [[float(x), float(y)] for x, y in points],
+            }
+        if not failed:
+            break
+        jobs = [job for job in jobs if job["id"] not in failed]
+    return jobs
+
+
 def _prepare_plan(args, folder, work, final_dir):
     manifest, episodes, windows, fp = original(folder)
-    hybrid = hybrid_config(manifest) if args.routing == "hybrid" else None
+    version = V2_HYBRID_VERSION if args.routing == "hybrid-v2" else HYBRID_PLAN_VERSION
+    hybrid = hybrid_config(manifest, version) if args.routing != "vlm" else None
     targets = _targets(manifest)
     lookup = {w["window_id"]: w for w in windows}
     jobs = []
@@ -325,11 +423,15 @@ def _prepare_plan(args, folder, work, final_dir):
         work.mkdir(parents=True)
         (work / "frames").mkdir()
         for task in sorted(groups):
-            rows = _sample(groups[task], args.limit_per_task, args.seed)
+            if hybrid and "early_ratio" in hybrid and 0 < args.limit_per_task < len(groups[task]):
+                rows = _pilot(groups[task], args.limit_per_task, args.seed, reader, lookup, targets, hybrid)
+            else:
+                rows = _sample(groups[task], args.limit_per_task, args.seed)
             print("{}: selected {} of {} windows".format(task, len(rows), len(groups[task])), flush=True)
             for r in sorted(rows, key=lambda x: x["window_id"]):
                 w = lookup[r["window_id"]]
-                r["start_context"] = reader.start_context(w)
+                if "start_context" not in r:
+                    r["start_context"] = reader.start_context(w)
                 inventory = reader.inventory(w)
                 inventory_text(inventory)  # Validate before saving a plan for paid requests.
                 raw = reader.frames(w)
@@ -344,21 +446,8 @@ def _prepare_plan(args, folder, work, final_dir):
                         a, b = b, a
                     job = dict(r, id=key, a=a, b=b, prompt_a=catalog[a], prompt_b=catalog[b], frames=frames,
                                inventory=inventory)
-                    if hybrid:
-                        job["geometry"] = route_comparison(job, hybrid)
-                    if args.mark_candidates and route_of(job) == "vlm":
-                        try:
-                            points = reader.projected_points(w, [a, b])
-                            ref = render_reference(raw[0][0], *points)
-                        except (ProjectionError, MarkerError) as exc:
-                            # Never silently fall back to an unmarked vote.
-                            skipped.append({"window_id": r["window_id"], "a": a, "b": b, "reason": exc.code})
-                            continue
-                        job["reference"] = {
-                            "sha256": _store_url(work / "frames", ref), "main_sha256": frames["0"][0],
-                            "marker_ids": [a, b], "pixel_xy": [[float(x), float(y)] for x, y in points],
-                        }
                     jobs.append(job)
+        jobs = _route_and_mark(jobs, hybrid, reader, lookup, work, skipped, args.mark_candidates)
     if not jobs:
         raise ValueError("No usable comparisons. Check camera projection and marker spacing: {}".format(
             dict(Counter(r["reason"] for r in skipped))))
@@ -370,9 +459,9 @@ def _prepare_plan(args, folder, work, final_dir):
     if args.mark_candidates:
         plan.update(mark_candidates=True, skipped_references=skipped)
     if hybrid:
-        plan["version"] = HYBRID_PLAN_VERSION
+        plan["version"] = version
         plan["hybrid"] = hybrid
-    plan.update(routing=args.routing, budget=budget(plan))
+    plan.update(routing="hybrid" if hybrid else "vlm", budget=budget(plan))
     write_review(work, plan)
     write_json(work / "plan.json", plan)
     return plan

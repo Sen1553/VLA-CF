@@ -11,6 +11,7 @@ import tempfile
 from eval.pick_preference_dataset import PreferenceDataset, SCHEMA
 
 from .common import preference_fingerprint, read_jsonl, write_json
+from .data import PairIndex, priority_policy, validate_priority
 
 
 _SPLITS = ("train", "validation", "test")
@@ -88,9 +89,14 @@ def combine(preferences_dirs, output_dir, holdout=()):
     if output.exists():
         raise FileExistsError("Choose a new output directory: " + str(output))
     inputs, sources, episodes, windows, matches, pairs = [], {}, {}, {}, {}, []
+    policy = None
     for path in preferences_dirs:
         directory = Path(path).resolve()
         manifest, local_episodes, local_windows = _read(directory)
+        incoming = priority_policy(manifest)
+        if inputs and incoming != policy:
+            raise ValueError("Cannot merge different pair_sampling policies. Rebuild all inputs with the same policy.")
+        policy = incoming
         inputs.append({"path": _relative(directory, output), "fingerprint": preference_fingerprint(directory),
                        "label_version": manifest.get("label_version")})
         for s in manifest["sources"]:
@@ -126,6 +132,8 @@ def combine(preferences_dirs, output_dir, holdout=()):
     kept = []
     used = set()
     for pair in pairs:
+        if policy:
+            validate_priority(pair)
         sides = [windows[pair[side + "_window_id"]] for side in ("positive", "negative")]
         task = sides[0]["task_key"]
         if sides[1]["task_key"] != task:
@@ -166,6 +174,8 @@ def combine(preferences_dirs, output_dir, holdout=()):
         "held_out_tasks": sorted(held), "inputs": inputs,
     }
     report = {"held_out_tasks": sorted(held), "pairs_by_task": by_task, "split_counts": {}}
+    if policy:
+        manifest["pair_sampling"] = report["pair_sampling"] = policy
     for split in _SPLITS:
         stats = {name: sum(r["split"] == split for r in data) for name, data in rows.items()}
         stats["initial_groups"] = len({e["split_group_id"] for e in rows["episodes"] if e["split"] == split})
@@ -184,6 +194,8 @@ def combine(preferences_dirs, output_dir, holdout=()):
                 for row in data:
                     stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
         write_json(stage / "manifest.json", manifest)
+        if policy:
+            report["priority_sampling"] = PairIndex(stage, "train").priority_sampling
         write_json(stage / "report.json", report)
         PreferenceDataset(stage)
         stage.rename(output)

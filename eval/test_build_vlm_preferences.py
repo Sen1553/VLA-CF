@@ -52,13 +52,22 @@ class VlmTest(unittest.TestCase):
         return self.stage("build", "--output-dir", self.out, *args)
 
     def test_default_hybrid_only_queries_early_uncertainty_and_merges_sources(self):
+        # The second reach descends between milk and ketchup. Its direction
+        # distinguishes either one from the third, never-picked salad dressing.
+        with h5py.File(self.src, "r+") as f:
+            for g in f["data"].values():
+                if g.attrs["actual_picked_object_id"] == "ketchup_1":
+                    for key in ("obs/ee_pos", "state"):
+                        g[key][5, :3] = [.2, -.12, .15]
+                        g[key][10, :3] = [.2, -.12, .05]
         self._camera_fixture()
         plan = self.stage("plan", "--preferences-dir", self.v2, "--limit-per-task", 0,
                           "--mark-candidates", "--start-control", "--reverse-check")
         self.assertEqual(plan["routing"], "hybrid")
         self.assertNotEqual(plan["version"], vlm.VERSION)
         counts = plan["budget"]
-        self.assertEqual(counts["by_phase"], {"early_rule": 21, "near_rule": 28, "early_vlm": 7})
+        self.assertEqual(counts["by_phase"], {"initial_rule": 14, "initial_skip": 14,
+                                             "early_rule": 7, "near_rule": 14, "early_vlm": 7})
         self.assertEqual(counts["requests"], 21)
         self.assertEqual(counts["all_vlm_requests"], 168)
         with self.assertRaisesRegex(ValueError, "Run label"):
@@ -83,9 +92,9 @@ class VlmTest(unittest.TestCase):
             for private in ("delta_mm", "distance_ratio", "geometry", "initial_distance", "picked"):
                 self.assertNotIn(private, text)
         report = self.build()
-        self.assertEqual(report["decisions"], {"accepted": 55, "tie": 1})
-        self.assertEqual(report["accepted_by"], {"rule": 49, "vlm": 6})
-        self.assertEqual(report["pairing"]["counts"]["instruction_swap_pairs"], 55)
+        self.assertEqual(report["decisions"], {"accepted": 41, "tie": 1, "geometry_abstained": 14})
+        self.assertEqual(report["accepted_by"], {"rule": 35, "vlm": 6})
+        self.assertEqual(report["pairing"]["counts"]["instruction_swap_pairs"], 41)
         self.assertGreater(report["pairing"]["counts"]["cross_trajectory_pairs"], 0)
         selected = {w["window_id"]: w for w in read_rows(self.out, "windows") if w["selected_for_training"]}
         mixed = [w for w in selected.values() if set(w["opponent_sources"].values()) == {"rule", "vlm"}]
@@ -94,7 +103,40 @@ class VlmTest(unittest.TestCase):
             self.assertEqual(bool(d["votes"]), d["route"] == "vlm")
             if d["result"] == "tie":
                 self.assertEqual(len(selected[d["window_id"]]["vlm_opponents"]), 1)
-        self.assertTrue(PairIndex(self.out, "train").pair_rows)
+        ix = PairIndex(self.out, "train")
+        self.assertTrue(ix.priority_sampling["enabled"])
+        self.assertTrue(all("sampling" in r for r in ix.pair_rows))
+        for pair in ix.pair_rows:
+            if pair["pair_type"] == "cross_trajectory":
+                self.assertEqual(pair["sampling"]["tier"], "weak")
+
+    def test_replay_verified_v1_keeps_original_votes_and_never_calls_api(self):
+        from eval import pick_vlm_plan
+        from eval.pick_hybrid import LEGACY_HYBRID_VERSION
+        # Recreate the on-disk v1 contract, without modifying production defaults.
+        with mock.patch.object(pick_vlm_plan, "HYBRID_PLAN_VERSION", LEGACY_HYBRID_VERSION), \
+             mock.patch.object(pick_vlm_plan, "hybrid_config", return_value={"margin_m": .002, "near_ratio": .6}):
+            plan = self.stage("plan", "--preferences-dir", self.v2, "--limit-per-task", 0)
+        (self.work / "plan.json").write_text(json.dumps(plan), encoding="utf8")
+        self.assertEqual(plan["budget"]["requests"], 7)
+        self.vote.return_value = {"choice": "tie", "reason": "test"}
+        self.stage("label")
+        saved = {p: p.read_bytes() for p in self.work.rglob("*.json")}
+        legacy = self.build()
+        self.assertNotIn("pair_sampling", legacy)
+        self.out = self.root / "replayed"
+        replay = self.build("--replay-routing")
+        self.assertEqual(replay["replay"]["new_requests"], 0)
+        self.assertEqual(replay["budget"]["requests"], 0)
+        self.assertEqual(replay["accepted_by"], {"rule": 49})
+        self.assertTrue((self.work / "review_v2.html").exists())
+        self.assertTrue(PairIndex(self.out, "train").priority_sampling["enabled"])
+        self.assertEqual({p: p.read_bytes() for p in self.work.rglob("*.json")}, saved)
+        self.assertEqual(self.vote.call_count, 7)
+        next((self.work / "votes").glob("*.json")).write_text('{"signature":"changed"}')
+        self.out = self.root / "invalid"
+        with self.assertRaisesRegex(ValueError, "Cached vote"):
+            self.build("--replay-routing")
 
     def test_local_only_without_credentials_or_session(self):
         with mock.patch.dict(os.environ, {"VLM_API_KEY": ""}):
