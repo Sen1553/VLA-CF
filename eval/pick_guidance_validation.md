@@ -28,6 +28,8 @@ python -m pick_scorer.gradient_diagnostics \
 
 只修改 XYZ 平移，保留旋转和夹爪命令。`--step-norm` 限制整个 5×3 平移扰动的 L2 范数，单位为控制器命令值。`--xyz-limit` 限制每个平移分量的绝对值。零梯度对应的动作保持不变。这一步检验局部方向。在线引导修改归一化动作坐标中的速度场，`--strength` 与此处的 `--step-norm` 不能直接换算。
 
+可选参数 `--object-pair ID1 ID2` 会同时筛选这两个实例之间的双向指令比较。默认诊断所有 Instruction Swap。若原始动作的 XYZ 已经超界，程序保留原始梯度统计，仅从回放计划中排除该窗口。查看 `gradients.json` 的 `replay.exported_pairs`、`replay.skipped_windows`、`replay.max_abs_xyz` 和 `replay.eligible_by_target` 核对覆盖情况。`replay.skipped` 逐对记录峰值所在的轴和窗口内步号，步号从 0 起算。若全部超界，程序会保存报告并退出，不生成空回放计划。
+
 先看 `gradients.json` 的 `warnings`、`by_target` 和 `by_phase.target_selection`。其中 `by_target` 按实际抓取对象分组。关注独立初态数 `initial_states`，两条指令各自的梯度非零比例 `matched_nonzero_rate`、`alternate_nonzero_rate`，以及梯度方向的平均余弦 `mean_raw_cosine`。余弦只统计两侧梯度都有效的样本。两条指令的动作方向可以含有相同的接近或下降分量，不要求梯度反向。方向是否有效需要回放验证。
 
 ## 2. 在采集环境中校验输入

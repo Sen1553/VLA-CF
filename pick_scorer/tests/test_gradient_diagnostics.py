@@ -65,7 +65,8 @@ class PerturbationTest(unittest.TestCase):
 
     def test_refuse_bad_options_before_reading_files(self):
         for kwargs in ({"split": "train"}, {"step_norm": 0}, {"xyz_limit": 1.1}, {"seed": -1},
-                       {"step_norm": np.nan}, {"step_norm": 0.05, "xyz_limit": 0.01}, {"batch_size": 0}):
+                       {"step_norm": np.nan}, {"step_norm": 0.05, "xyz_limit": 0.01}, {"batch_size": 0},
+                       {"object_pair": ["milk_1", "milk_1"]}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 diagnose(None, None, None, **kwargs)
 
@@ -147,6 +148,44 @@ class GradientDiagnosticsTest(unittest.TestCase):
             np.testing.assert_array_equal(row["actions"]["original"], original)
             for command in row["actions"].values():
                 np.testing.assert_array_equal(np.asarray(command)[:, 3:], original[:, 3:])
+
+    def test_over_limit_is_in_gradient_statistics_but_not_replayed(self):
+        self.make_checkpoint()
+        index = PairIndex(self.pref, "validation")
+        window = next(p["positive_window_id"] for p in self.swaps
+                      if index.matches[p["positive_match_id"]]["scoring_object_id"] == "milk_1")
+        with h5py.File(self.features, "r+") as handle:
+            for i, key in enumerate(handle["window_ids"].asstr()[:]):
+                if key == window:
+                    handle["actions"][i, 2, 1] = -1.125
+        options = dict(object_pair=["ketchup_1", "milk_1"], batch_size=3)
+        plain, rows = diagnose(self.pref, self.features, self.checkpoint, **options)
+        report, replay = diagnose(self.pref, self.features, self.checkpoint, include_replay=True, **options)
+        self.assertEqual(report["overall"], plain["overall"])
+        self.assertEqual(report["overall"]["pairs"], 3)
+        self.assertEqual(set(report["by_target"]), {"ketchup_1", "milk_1"})
+        stats = report["replay"]
+        self.assertEqual((stats["requested_pairs"], stats["exported_pairs"], stats["skipped_pairs"]), (3, 2, 1))
+        self.assertEqual(stats["skipped_windows"], 1)
+        self.assertEqual(stats["max_abs_xyz"], 1.125)
+        skip, = stats["skipped"]
+        self.assertEqual((skip["window_id"], skip["step"], skip["axis"], skip["value"]), (window, 2, "y", -1.125))
+        self.assertEqual([r["pair_id"] for r in replay], [r["pair_id"] for r in rows if r["window_id"] != window])
+
+    def test_all_over_limit_saves_diagnostics_and_refuses_empty_plan(self):
+        self.make_checkpoint()
+        with h5py.File(self.features, "r+") as handle:
+            handle["actions"][:, 1, 0] = 1.01
+        output, replay = self.directory / "diagnostics.json", self.directory / "replay.jsonl"
+        argv = ["--preferences-dir", str(self.pref), "--features", str(self.features),
+                "--checkpoint", str(self.checkpoint), "--output", str(output), "--replay-output", str(replay)]
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "No replayable windows"):
+            main(argv)
+        stats = read_json(output)["replay"]
+        self.assertEqual(stats["exported_pairs"], 0)
+        self.assertEqual(stats["skipped_pairs"], len(self.swaps))
+        self.assertEqual(stats["skipped_windows"], len({r["positive_window_id"] for r in self.swaps}))
+        self.assertFalse(replay.exists())
 
     def test_no_action_model_retains_zero_gradients_and_undefined_cosines(self):
         self.make_checkpoint("none")

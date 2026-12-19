@@ -80,19 +80,26 @@ def _by(rows, field):
 
 
 def diagnose(preferences_dir, features, checkpoint, split="validation", batch_size=16, *,
-             step_norm=0.05, xyz_limit=1.0, seed=7, include_replay=False):
-    """Return an aggregate report and one record per instruction swap."""
+             step_norm=0.05, xyz_limit=1.0, seed=7, include_replay=False, object_pair=None):
+    """Diagnose every selected swap. Exclude invalid baselines only from replay."""
     if split not in ("validation", "test"):
         raise ValueError("Use a held-out validation or test split")
     if batch_size < 1 or seed < 0:
         raise ValueError("batch_size must be positive and seed nonnegative")
     if not np.isfinite([step_norm, xyz_limit]).all() or not 0 < step_norm <= xyz_limit <= 1:
         raise ValueError("Require finite 0 < step_norm <= xyz_limit <= 1 in LIBERO controller units")
+    if object_pair is not None and (len(object_pair) != 2 or len(set(object_pair)) != 2):
+        raise ValueError("Expected two distinct object IDs for --object-pair")
 
     index = PairIndex(preferences_dir, split)
     swaps = [i for i, row in enumerate(index.pair_rows) if row["pair_type"] == "instruction_swap"]
+    if object_pair is not None:
+        wanted = set(object_pair)
+        swaps = [i for i in swaps if {
+            index.matches[index.pair_rows[i][side + "_match_id"]]["scoring_object_id"]
+            for side in ("positive", "negative")} == wanted]
     if not swaps:
-        raise ValueError("No instruction_swap pairs in " + split)
+        raise ValueError("No instruction_swap pairs in {} for the requested selection".format(split))
     cache = FeatureCache(features, preferences_dir)
     cache.require_index(index)
     checkpoint_hash = file_sha256(checkpoint)
@@ -109,6 +116,8 @@ def diagnose(preferences_dir, features, checkpoint, split="validation", batch_si
                   "preferences_fingerprint": cache.fingerprint, "feature_cache_sha256": cache.sha256,
                   "step_norm": step_norm, "xyz_limit": xyz_limit, "seed": seed}
     records = []
+    skipped = []
+    peak_xyz = 0.0
     for start in range(0, len(swaps), batch_size):
         positions = swaps[start:start + batch_size]
         count = len(positions)
@@ -137,14 +146,26 @@ def diagnose(preferences_dir, features, checkpoint, split="validation", batch_si
                    "xyz": _xyz_metrics(matched[i], alternate[i])}
             for name in ("source_id", "trajectory_id", "window_id", "window_start", "phase", "split_group_id"):
                 row[name] = window[name]
+            records.append(row)
             if include_replay:
+                # The original rollout is ground truth. Clipping it would change the
+                # baseline, the replay fidelity check and the perturbation budget.
+                xyz = batch["actions"][i, :, :3]
+                magnitude = np.abs(xyz)
+                peak = float(magnitude.max())
+                peak_xyz = max(peak_xyz, peak)
+                if peak > xyz_limit:
+                    t, axis = np.unravel_index(magnitude.argmax(), magnitude.shape)
+                    skipped.append(dict(row, reason="recorded_xyz_out_of_bounds",
+                                        step=int(t), axis="xyz"[axis], value=float(xyz[t, axis]),
+                                        max_abs_xyz=peak))
+                    continue
                 # Keep repeated matched windows identical across alternative prompts.
                 row["schema"] = "pick_gradient_replay_v2"
                 identifier = hashlib.sha256(window["window_id"].encode("utf-8")).digest()
                 rng = np.random.default_rng([seed, int.from_bytes(identifier[:8], "little")])
                 row["actions"] = _perturbations(batch["actions"][i], matched[i], alternate[i],
                                                 step_norm, xyz_limit, rng)
-            records.append(row)
 
     if file_sha256(checkpoint) != checkpoint_hash or preference_fingerprint(preferences_dir) != cache.fingerprint:
         raise ValueError("Checkpoint or preference indices changed during diagnostics")
@@ -154,6 +175,19 @@ def diagnose(preferences_dir, features, checkpoint, split="validation", batch_si
               "by_target": _by(records, "target_object_id"), "warnings": [],
               "interpretation": "Raw XYZ gradients under swapped instructions. Sensitivity alone does not establish "
                                 "movement toward a target or successful grasping."}
+    if object_pair is not None:
+        report["object_pair"] = sorted(object_pair)
+    if include_replay:
+        eligible = [r for r in records if "actions" in r]
+        report["replay"] = {"requested_pairs": len(records), "exported_pairs": len(eligible),
+                            "skipped_pairs": len(skipped), "max_abs_xyz": peak_xyz,
+                            "skipped_windows": len({r["window_id"] for r in skipped}),
+                            "eligible_by_target": _by(eligible, "target_object_id"), "skipped": skipped}
+        if skipped:
+            report["warnings"].append(
+                "Recorded XYZ outside +/-{} in {} swaps. Counted in gradient statistics, "
+                "excluded from replay. See replay.skipped.".format(xyz_limit, len(skipped)))
+        records = eligible
     if "target_selection" not in report["by_phase"]:
         report["warnings"].append("No target_selection swaps. Early guidance was not assessed.")
     if len(report["by_target"]) < 2:
@@ -167,6 +201,8 @@ def main(argv=None):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--split", choices=("validation", "test"), default="validation")
     parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--object-pair", nargs=2, metavar=("ID1", "ID2"),
+                        help="Only these two object IDs, in either instruction order")
     parser.add_argument("--replay-output", type=Path, help="Optional JSONL of bounded action variants for replay")
     parser.add_argument("--step-norm", type=float, default=0.05, help="L2 step budget across the full XYZ window")
     parser.add_argument("--xyz-limit", type=float, default=1.0, help="Absolute per-component XYZ command bound")
@@ -176,7 +212,7 @@ def main(argv=None):
     if output.exists() or (replay and (replay.exists() or replay.resolve() == output.resolve())):
         raise FileExistsError("Choose distinct, unused diagnostic and replay paths")
     report, records = diagnose(**args, include_replay=replay is not None)
-    if replay:
+    if replay and records:
         replay.parent.mkdir(parents=True, exist_ok=True)
         with replay.open("x", encoding="utf-8") as stream:
             for row in records:
@@ -186,6 +222,9 @@ def main(argv=None):
     with output.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
         stream.write("\n")
+    if replay:
+        print("Replay: {exported_pairs}/{requested_pairs} swaps exported, {skipped_windows} windows "
+              "excluded, max |XYZ|={max_abs_xyz:.8g}".format(**report["replay"]))
     for name, group in [("overall", report["overall"]), *report["by_phase"].items()]:
         cosine = group["mean_raw_cosine"]
         print("{} | swaps={} | nonzero XYZ matched={:.1%} alternate={:.1%} | mean cosine={} (n={})".format(
@@ -195,6 +234,8 @@ def main(argv=None):
     for warning in report["warnings"]:
         print("WARNING:", warning)
     print("Report:", output)
+    if replay and not records:
+        raise SystemExit("No replayable windows. Gradient report saved. Check controller units and limits.")
 
 
 if __name__ == "__main__":
