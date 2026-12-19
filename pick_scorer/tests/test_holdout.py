@@ -115,6 +115,58 @@ class HoldoutTest(unittest.TestCase):
         self.assertEqual(len(PairIndex(self.out, "train").matches), 2)
         self.assertEqual(len(PairIndex(self.out, "test").pair_rows), 2)
 
+    def test_swap_limit_counts_and_draws_are_train_local(self):
+        fixture = IndexFixture(self.root / "trial")
+        fixture.manifest.update(sampling_policy="task_target_v1", pair_sampling="motion_priority_v1")
+
+        def swap(name, task, target, rival, split="train"):
+            w = fixture.window(name, target=target, split=split)
+            w["task_key"] = task
+            fixture.pair(name, w)
+            fixture.matches[-1].update(scoring_object_id=rival, scoring_prompt="pick up " + rival)
+            return w
+
+        for i in range(3):
+            a = swap("a" + str(i), OBJECT, "a", "b")
+            b = swap("b" + str(i), OBJECT, "b", "a")
+        fixture.pair("cross", a, b, "cross_trajectory")
+        # b is supported in OBJECT and in SPATIAL validation, never in SPATIAL train.
+        for i in range(8):
+            swap("aux" + str(i), SPATIAL, "a", "b")
+        swap("val", SPATIAL, "b", "a", split="validation")
+        swap("held", OOD, "a", "b")
+        for pair in fixture.pairs:
+            pair["sampling"] = {"tier": "close"}
+        fixture.write()
+        write_rows(fixture.directory / "episodes.jsonl", (
+            {k: w[k] for k in ("source_id", "trajectory_id", "split_group_id", "scene_id", "split")}
+            for w in fixture.windows))
+        raw = self.root / "raw"
+        combine([fixture.directory], raw, [OOD])
+        report = combine([fixture.directory], self.out, [OOD], limit_one_sided_swaps=True)
+        self.assertEqual(report["swap_limit"]["removed"], 6)
+        self.assertEqual(report["swap_limit"]["one_sided_kept"], 2)
+        self.assertAlmostEqual(report["swap_limit"]["expected_fraction"], .25)
+        train = PairIndex(self.out, "train")
+        weights = {p["pair_id"]: w for p, w in zip(train.pair_rows, train.sampling_weights)}
+        self.assertAlmostEqual(sum(weights.values()), 1.)
+        self.assertAlmostEqual(weights["cross"], .25)
+        self.assertAlmostEqual(sum(v for k, v in weights.items() if k.startswith("aux")), .75 * .25)
+        for p in train.pair_rows:
+            if p["pair_type"] == "instruction_swap":
+                self.assertEqual(p["one_sided_swap"], p["task_key"] == SPATIAL)
+        self.assertEqual(len(PairIndex(raw, "train").pair_rows), 15)
+        for split in ("validation", "test"):
+            self.assertEqual(PairIndex(self.out, split).pair_rows, PairIndex(raw, split).pair_rows)
+
+    def test_swap_limit_without_supported_rivals_keeps_cross_only(self):
+        pref = self.index("obj", OBJECT)
+        combine([pref], self.out, limit_one_sided_swaps=True)
+        self.assertEqual(PreferenceDataset(self.out).pair_ids("train"), ["obj_cross"])
+        self.assertEqual(PairIndex(self.out, "train").one_sided_swap_fraction, 0.)
+        with self.assertRaisesRegex(ValueError, "No supported train swaps"):
+            combine([pref, self.index("ood", OOD)], self.root / "none", [OOD], limit_one_sided_swaps=True)
+
     def test_motion_priority_survives_merge_and_mixed_policies_are_rejected(self):
         inputs = [self.index("obj", OBJECT), self.index("spatial", SPATIAL)]
         for i, directory in enumerate(inputs):

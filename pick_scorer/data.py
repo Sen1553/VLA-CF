@@ -16,6 +16,7 @@ from eval.pick_preference_dataset import PreferenceDataset
 
 
 MAX_WINDOW_MULTIPLIER = 3.0
+ONE_SIDED_SWAP_CAP = 0.25
 MOTION_PRIORITY = "motion_priority_v1"
 TIER_FACTORS = {"reversal": 6.0, "close": 4.0, "standard": 1.0, "weak": 0.5}
 _FLAGS = ("close_start", "static_wrong", "motion_supported", "static_wrong_supported")
@@ -68,11 +69,11 @@ def validate_priority(pair):
 
 
 def _priority_weights(pairs, base):
-    """Tilt within (task, pair type, positive target) without changing group mass."""
+    """Preserve task/type/target mass within each active sampling pool."""
     groups = defaultdict(lambda: defaultdict(list))
     weights = base.copy()
     for i, p in enumerate(pairs):
-        group = p["task_key"], p["pair_type"], p["positive_target_object"]
+        group = p["task_key"], p["pair_type"], p["positive_target_object"], p.get("one_sided_swap")
         groups[group][p["positive_window_id"]].append(i)
         weights[i] *= TIER_FACTORS[p["sampling"]["tier"]]
     for windows in groups.values():
@@ -85,6 +86,26 @@ def _priority_weights(pairs, base):
         for w, ids in windows.items():
             weights[ids] *= shares[w] / requested[w]
     return weights
+
+
+def _limit_swap_mass(pairs, weights, cap):
+    """Constrain conditional exposure after task balancing. Leave cross weights alone."""
+    swaps = np.array([p["pair_type"] == "instruction_swap" for p in pairs], dtype=bool)
+    if cap != ONE_SIDED_SWAP_CAP or any(
+            type(p.get("one_sided_swap")) is not bool for p, swap in zip(pairs, swaps) if swap):
+        raise ValueError("Invalid one-sided swap sampling metadata")
+    extra = swaps & np.array([p.get("one_sided_swap", False) for p in pairs], dtype=bool)
+    if extra.sum() > cap * swaps.sum():
+        raise ValueError("Too many one-sided training swaps for the requested cap")
+    if not extra.any():
+        return weights, 0.0
+    share = float(weights[extra].sum() / weights[swaps].sum())
+    if share > cap:
+        weights = weights.copy()
+        weights[extra] *= cap / share
+        weights[swaps & ~extra] *= (1 - cap) / (1 - share)
+        share = cap
+    return weights, share
 
 
 def _priority_report(pairs, base, weights, enabled):
@@ -120,7 +141,8 @@ class PairIndex:
     positive trajectory, positive window, then individual pair. Legacy indices
     use pair type and (scene, positive target) as the first two levels and
     divide equally at each level. Motion priorities tilt training draws only,
-    with a cap per positive window within each task/type/target.
+    with a cap per positive window within each task/type/target and swap pool.
+    A one-sided swap limit can then redistribute mass between the two pools.
     A trajectory identity includes source_id to avoid conflating demo names in
     different HDF5 files. An empty split has an empty weight vector and cannot be
     sampled; any nonempty split's weights sum to one.
@@ -174,14 +196,19 @@ class PairIndex:
                            for value in self.phase_prior.values())
                     or any(row["phase"] not in self.phase_prior for row in self.pair_rows)):
                 raise ValueError("phase_sampling_weights must give a positive finite weight for each paired phase")
-        self.sampling_weights = self._sampling_weights()
+        base = self.sampling_weights = self._sampling_weights()
         self.priority_sampling = None
-        if priority_policy(self.manifest):
+        self.one_sided_swap_fraction = None
+        policy = priority_policy(self.manifest)
+        if policy:
             for pair in self.pair_rows:
                 validate_priority(pair)
-            base = self.sampling_weights
             if split == "train":
                 self.sampling_weights = _priority_weights(self.pair_rows, base)
+        if split == "train" and "one_sided_swap_cap" in self.manifest:
+            self.sampling_weights, self.one_sided_swap_fraction = _limit_swap_mass(
+                self.pair_rows, self.sampling_weights, self.manifest["one_sided_swap_cap"])
+        if policy:
             self.priority_sampling = _priority_report(self.pair_rows, base, self.sampling_weights, split == "train")
         phase_mass = Counter()
         for row, weight in zip(self.pair_rows, self.sampling_weights):

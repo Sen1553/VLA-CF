@@ -11,7 +11,7 @@ import tempfile
 from eval.pick_preference_dataset import PreferenceDataset, SCHEMA
 
 from .common import preference_fingerprint, read_jsonl, write_json
-from .data import PairIndex, priority_policy, validate_priority
+from .data import ONE_SIDED_SWAP_CAP, PairIndex, priority_policy, validate_priority
 
 
 _SPLITS = ("train", "validation", "test")
@@ -79,7 +79,61 @@ def _read(directory):
     return dataset.manifest, episodes, windows
 
 
-def combine(preferences_dirs, output_dir, holdout=()):
+def _limit_train_swaps(pairs, windows, matches, by_task):
+    """Thin negative-only instructions after splitting. Keep all action comparisons."""
+    swaps = [p for p in pairs if p["split"] == "train" and p["pair_type"] == "instruction_swap"]
+
+    def target(p, side):
+        w = windows[p["positive_window_id"]]
+        return (p["task_key"], w.get("scene_variant_id") or w["scene_id"],
+                matches[p[side + "_match_id"]]["scoring_object_id"])
+
+    def order(p):
+        w = windows[p["positive_window_id"]]
+        rival = target(p, "negative")[-1]
+        voted = w.get("opponent_sources", {}).get(rival) == "vlm"
+        tier = p.get("sampling", {}).get("tier", "standard")
+        return (tier == "weak", not voted, tier == "standard", p["pair_id"])
+
+    # Removing the only outgoing example of Y can make X > Y one-sided.
+    # Recheck in the retained set, never borrowing support from held-out rows.
+    initial = len(swaps)
+    cross_positives = {target(p, "positive") for p in pairs
+                       if p["split"] == "train" and p["pair_type"] == "cross_trajectory"}
+    dropped = set()
+    while swaps:
+        positives = cross_positives | {target(p, "positive") for p in swaps}
+        extra = [p for p in swaps if target(p, "negative") not in positives]
+        quota = int((len(swaps) - len(extra)) * ONE_SIDED_SWAP_CAP / (1 - ONE_SIDED_SWAP_CAP))
+        if len(extra) <= quota:
+            break
+        # One auxiliary instruction per window, taking turns across tasks.
+        pools = defaultdict(list)
+        seen = set()
+        for p in sorted(extra, key=order):
+            if p["positive_window_id"] not in seen:
+                pools[p["task_key"]].append(p)
+                seen.add(p["positive_window_id"])
+        ranked = sorted((n, order(p), p["pair_id"]) for pool in pools.values() for n, p in enumerate(pool))
+        selected = {pid for _, _, pid in ranked[:quota]}
+        dropped.update(p["pair_id"] for p in extra if p["pair_id"] not in selected)
+        swaps = [p for p in swaps if p["pair_id"] not in dropped]
+
+    if initial and not swaps and not cross_positives:
+        raise ValueError("No supported train swaps. Combine more tasks or omit --limit-one-sided-swaps.")
+    for p in swaps:
+        p["one_sided_swap"] = target(p, "negative") not in positives
+    for p in pairs:
+        if p["pair_id"] in dropped:
+            by_task[p["task_key"]]["train"] -= 1
+            by_task[p["task_key"]]["excluded_one_sided"] += 1
+    return [p for p in pairs if p["pair_id"] not in dropped], {
+        "train_swaps_before": initial, "train_swaps_after": len(swaps),
+        "one_sided_kept": sum(p["one_sided_swap"] for p in swaps), "removed": len(dropped),
+    }
+
+
+def combine(preferences_dirs, output_dir, holdout=(), *, limit_one_sided_swaps=False):
     """Preserve upstream splits except for promotion of held-out tasks to test.
 
     A shared reset in multiple splits is reserved for the most protected split.
@@ -93,6 +147,8 @@ def combine(preferences_dirs, output_dir, holdout=()):
     for path in preferences_dirs:
         directory = Path(path).resolve()
         manifest, local_episodes, local_windows = _read(directory)
+        if manifest.get("one_sided_swap_cap") is not None:
+            raise ValueError("Merge the original preference indices before limiting one-sided swaps.")
         incoming = priority_policy(manifest)
         if inputs and incoming != policy:
             raise ValueError("Cannot merge different pair_sampling policies. Rebuild all inputs with the same policy.")
@@ -130,7 +186,6 @@ def combine(preferences_dirs, output_dir, holdout=()):
 
     by_task = {task: Counter(dict.fromkeys(_SPLITS, 0)) for task in sorted(tasks)}
     kept = []
-    used = set()
     for pair in pairs:
         if policy:
             validate_priority(pair)
@@ -150,9 +205,11 @@ def combine(preferences_dirs, output_dir, holdout=()):
             continue
         count[split] += 1
         kept.append(dict(pair, task_key=task, original_split=pair["split"], split=split))
-        used.update((pair["positive_match_id"], pair["negative_match_id"]))
     if not kept:
         raise ValueError("No preference pairs to merge")
+    if limit_one_sided_swaps:
+        kept, swap_report = _limit_train_swaps(kept, windows, matches, by_task)
+    used = {p[side + "_match_id"] for p in kept for side in ("positive", "negative")}
 
     def tagged(row, task):
         return dict(row, task_key=task, original_split=row["split"],
@@ -174,6 +231,9 @@ def combine(preferences_dirs, output_dir, holdout=()):
         "held_out_tasks": sorted(held), "inputs": inputs,
     }
     report = {"held_out_tasks": sorted(held), "pairs_by_task": by_task, "split_counts": {}}
+    if limit_one_sided_swaps:
+        manifest["one_sided_swap_cap"] = ONE_SIDED_SWAP_CAP
+        report["swap_limit"] = swap_report
     if policy:
         manifest["pair_sampling"] = report["pair_sampling"] = policy
     for split in _SPLITS:
@@ -194,8 +254,12 @@ def combine(preferences_dirs, output_dir, holdout=()):
                 for row in data:
                     stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
         write_json(stage / "manifest.json", manifest)
-        if policy:
-            report["priority_sampling"] = PairIndex(stage, "train").priority_sampling
+        if policy or limit_one_sided_swaps:
+            index = PairIndex(stage, "train")
+            if policy:
+                report["priority_sampling"] = index.priority_sampling
+            if limit_one_sided_swaps:
+                report["swap_limit"]["expected_fraction"] = index.one_sided_swap_fraction
         write_json(stage / "report.json", report)
         PreferenceDataset(stage)
         stage.rename(output)
@@ -206,10 +270,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preferences-dirs", required=True, nargs="+", type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--limit-one-sided-swaps", action="store_true",
+                        help="Cap negative-only targets at 25%% of train swaps, by count and expected draws.")
     parser.add_argument("--holdout", nargs="+", default=(),
                         help="Full task keys or suite:one-based-number, e.g. spatial:10 ood:05")
     args = parser.parse_args(argv)
-    report = combine(args.preferences_dirs, args.output_dir, args.holdout)
+    report = combine(args.preferences_dirs, args.output_dir, args.holdout,
+                     limit_one_sided_swaps=args.limit_one_sided_swaps)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     if any(not report["split_counts"][split]["pairs"] for split in ("train", "validation")):
         print("Audit only. Training requires both train and validation pairs.")

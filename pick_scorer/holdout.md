@@ -23,6 +23,25 @@ python -m pick_scorer.holdout \
 - 输出是新的训练索引，沿用原始 HDF5，保留父索引路径、指纹与 `original_split`。切换留出任务时使用新的索引、特征文件和训练目录。
 - 混合 v2 和 v3 索引均保留 `motion_priority_v1`，合并时需各套件使用相同采样策略。建议同一实验使用同一版本的标注计划。合并报告中 `priority_sampling.by_type` 给出最终训练集的期望抽样分布。查看每种偏好的 `flags.close_start` 及 `flags.static_wrong_supported` 即可比较调整前后的占比。
 
+### 可选实验，减少只当负例的目标
+
+合并时加 `--limit-one-sided-swaps`。以下命令复用三套已有的偏好索引，不调用 VLM。默认不加此参数时保留全部原始 Swap。
+
+```bash
+PILOT=datasets/libero_cf_pick/hybrid_trial_10_v3
+PREF="$PILOT/combined_limited"
+python -m pick_scorer.holdout \
+  --preferences-dirs "$PILOT/object_preferences" "$PILOT/ood_preferences" "$PILOT/spatial_preferences" \
+  --limit-one-sided-swaps \
+  --output-dir "$PREF"
+```
+
+整任务留出及共享初态过滤后，在同一任务、同一场景布局的训练对里查找负目标是否也作为正例出现。没有正例的 Instruction Swap 记为单侧。限量时按任务轮流挑选，尽量分散到不同窗口，优先保留非弱监督、VLM 复核和运动证据较强的比较。删减后重新检查正例覆盖。Cross Trajectory、验证集和测试集不参与删减。
+
+单侧对数及其预期抽样占比均至多占**合并后训练集所有 Swap 的 25%**。这个实验值允许某些任务只有单侧对，抽样时允许调整各任务的总权重。单个 batch 的比例会波动。若没有足够的双侧对，可能不保留单侧对。若训练对因此全部消失，命令会报错。
+
+查看 `report.json` 的 `swap_limit` 和 `pairs_by_task`。换留出任务时，请从三个原始偏好索引重新合并。小试验仅有 train，适合核查分布。正式训练需包含 validation，并为新索引重新导出特征。
+
 ## 2. 导出特征并训练同一个 Scorer
 
 在同一个 Bash 窗口从采集环境切换到 OpenPI 环境，按实际位置设置 `PI`。为方便复用同一个特征缓存，导出时指定全部三个划分。训练仅使用 train 拟合归一化参数和模型，按 validation 早停和选取最佳 checkpoint。
