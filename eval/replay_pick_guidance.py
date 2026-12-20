@@ -37,6 +37,18 @@ class ReplayMismatch(Exception):
     """The simulator could not reproduce this recorded history or horizon."""
 
 
+def _guidance_mode(row):
+    """Legacy plans perturbed XYZ over all five controller steps."""
+    if "guidance_axes" not in row and "guidance_steps" not in row:
+        return "xyz", 5
+    if row["schema"] != V2:
+        raise ValueError("Only v2 replay plans support guidance_axes and guidance_steps")
+    axes, steps = row.get("guidance_axes"), row.get("guidance_steps")
+    if axes not in ("xy", "xyz") or type(steps) is not int or not 1 <= steps <= 5:
+        raise ValueError("Expected both guidance_axes (xy or xyz) and guidance_steps (integer 1 to 5)")
+    return axes, steps
+
+
 def _commands(row, recorded):
     """Check the matched control and preserve full precision outside the perturbation."""
     radius, limit = row["step_norm"], row["xyz_limit"]
@@ -51,9 +63,14 @@ def _commands(row, recorded):
     # Export uses the float32 feature cache. Baseline replay uses recorded float64.
     if not np.array_equal(actions[0], recorded.astype(np.float32)):
         raise ValueError("Replay original differs from the recorded query")
-    if (np.abs(actions[:, :, :3]) > limit + 1e-8).any() or (actions[:, :, 3:] != actions[0, :, 3:]).any():
+    if (np.abs(actions[:, :, :3]) > limit + 1e-8).any():
         raise ValueError("Only bounded XYZ perturbations are allowed")
     deltas = actions - actions[0]
+    axes, steps = _guidance_mode(row)
+    # Guided and random branches must share the same support. All five
+    # actions still execute so every variant has an identical horizon.
+    if np.any(deltas[:, steps:]) or np.any(deltas[:, :, len(axes):]):
+        raise ValueError("Perturbation outside active guidance axes or steps")
     norms = np.linalg.norm(deltas, axis=(1, 2))
     if (norms > radius + 1e-8).any():
         raise ValueError("Perturbation exceeds step_norm")
@@ -270,12 +287,20 @@ def replay(preferences_dir, replay_input, output, *, phase=None, limit=0, atol=1
     rows = list(read_jsonl(replay_input))
     if rows and (rows[0].get("schema") not in SCHEMAS or any(r.get("schema") != rows[0]["schema"] for r in rows)):
         raise ValueError("Mixed or unsupported replay schema")
+    # A pilot run (--limit) must not hide a mixed ablation file.
+    if rows:
+        axes, steps = _guidance_mode(rows[0])
+        if any(_guidance_mode(r) != (axes, steps) or r["step_norm"] != rows[0]["step_norm"]
+               or r["xyz_limit"] != rows[0]["xyz_limit"] for r in rows):
+            raise ValueError("Mixed guidance configuration in replay plan")
     rows = [r for r in rows if phase is None or r["phase"] == phase]
     rows = rows[:limit] if limit else rows
     if not rows:
         raise ValueError("No replay rows selected")
     schema = rows[0]["schema"]
     index, provenance = _check_index(rows, preferences_dir)
+    if schema == V2:
+        provenance.update(guidance_axes=axes, guidance_steps=steps)
     cases = []
     env, current = None, None
     try:

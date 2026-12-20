@@ -131,6 +131,7 @@ class ReplayTest(unittest.TestCase):
         self.direct()
         report = self.play()
         self.assertEqual(report["schema"], "pick_guidance_replay_v2")
+        self.assertEqual((report["guidance_axes"], report["guidance_steps"]), ("xyz", 5))
         self.assertEqual(self.env.resets, 5)
         self.assertEqual(report["cases"][0]["collection_branch"], "alternate")
         stats = report["overall"]
@@ -142,6 +143,50 @@ class ReplayTest(unittest.TestCase):
             self.assertGreater(stats[name]["mean_absolute_gain_over_random_mm"], 0.)
             self.assertGreater(stats[name]["mean_relative_gain_over_random_mm"], 0.)
         self.assertEqual(stats, report["by_phase"][self.row["phase"]])
+
+    def test_xy_prefix_still_executes_five_steps_and_reports_mode(self):
+        self.direct()
+        self.row.update(guidance_axes="xy", guidance_steps=1)
+        validation = self.play(validate_only=True)
+        self.assertEqual((validation["guidance_axes"], validation["guidance_steps"]), ("xy", 1))
+        self.out = self.out.with_name("replay.json")
+        report = self.play()
+        self.assertEqual((report["guidance_axes"], report["guidance_steps"]), ("xy", 1))
+        self.assertEqual(self.env.t, self.row["window_start"] + 5)
+        self.assertEqual(report["overall"]["complete"], 1)
+        self.assertAlmostEqual(report["overall"]["alternate"]["mean_absolute_gain_mm"], 5.)
+
+    def test_rejects_malformed_or_mixed_guidance_before_limit(self):
+        self.row.update(guidance_axes="xyz", guidance_steps=5)
+        with self.assertRaisesRegex(ValueError, "v2"):
+            self.play(validate_only=True)
+        del self.row["guidance_axes"], self.row["guidance_steps"]
+        self.direct()
+        for invalid in (dict(guidance_axes="xy"), dict(guidance_steps=3),
+                        dict(guidance_axes="yz", guidance_steps=3),
+                        *(dict(guidance_axes="xyz", guidance_steps=k) for k in (True, 3., 0, 6, "1", None))):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "guidance_axes"):
+                player._commands(dict(self.row, **invalid), np.asarray(self.row["actions"]["original"]))
+        for change in (dict(guidance_axes="xy", guidance_steps=5), dict(guidance_axes="xyz", guidance_steps=3),
+                       dict(step_norm=.02), dict(xyz_limit=.8)):
+            second = dict(self.row, **change)
+            self.plan.write_text(json.dumps(self.row) + "\n" + json.dumps(second) + "\n", encoding="utf-8")
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Mixed guidance"):
+                player.replay(self.pref, self.plan, self.out, limit=1, validate_only=True)
+        self.assertFalse(self.out.exists())
+
+    def test_mask_applies_to_guided_and_random_branches(self):
+        self.direct()
+        self.row.update(guidance_axes="xy", guidance_steps=3)
+        recorded = np.asarray(self.row["actions"]["original"])
+        for name in player.DIRECT_BRANCHES[1:]:
+            for step, col in ((2, 2), (3, 0), (4, 1), (0, 3), (1, 6)):
+                action = self.row["actions"][name][step]
+                saved = action[col]
+                action[col] += 1e-9  # A norm check alone would miss this change.
+                with self.subTest(name=name, step=step, col=col), self.assertRaisesRegex(ValueError, "outside active"):
+                    player._commands(self.row, recorded)
+                action[col] = saved
 
     def test_direct_zero_step_and_exact_prompt_matching(self):
         self.direct()

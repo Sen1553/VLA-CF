@@ -7,7 +7,6 @@ which may differ from the instruction originally issued during collection.
 
 import argparse
 from collections import defaultdict
-import hashlib
 import json
 from pathlib import Path
 
@@ -16,6 +15,7 @@ import numpy as np
 from .cache import FeatureCache, pair_batch
 from .common import file_sha256, preference_fingerprint
 from .data import PairIndex
+from .guidance_actions import perturbations as _perturbations, window_rng
 from .inference import PickScorer
 
 
@@ -29,32 +29,6 @@ def _xyz_metrics(matched, alternate):
     if min(a, b) > _EPS:
         cosine = float(np.clip(np.vdot(matched, alternate) / (a * b), -1.0, 1.0))
     return {"matched_norm": a, "alternate_norm": b, "raw_cosine": cosine}
-
-
-def _perturbations(actions, matched, alternate, step_norm, xyz_limit, rng):
-    """Perturb XYZ only. Preserve the original command, rotation and gripper."""
-    original = np.asarray(actions, dtype=np.float64)
-    xyz = original[:, :3]
-    if np.any(np.abs(xyz) > xyz_limit):
-        raise ValueError("Recorded XYZ exceeds --xyz-limit. Check controller units and limits.")
-
-    result = {"original": original.tolist()}
-    # Use the same random direction for both controls, matching the actual
-    # norm of each direct step after clipping to the controller bounds.
-    direction = rng.standard_normal(xyz.shape)
-    direction /= np.linalg.norm(direction)
-    for key, gradient in (("matched", matched), ("alternate", alternate)):
-        norm = np.linalg.norm(gradient)
-        command = original.copy()
-        if norm > _EPS:
-            command[:, :3] = np.clip(xyz + gradient * (step_norm / norm), -xyz_limit, xyz_limit)
-        result[key] = command.tolist()
-        random = direction * np.linalg.norm(command[:, :3] - xyz)
-        # Reflect components hitting a bound without changing the L2 norm.
-        control = original.copy()
-        control[:, :3] += np.where(np.abs(xyz + random) > xyz_limit, -random, random)
-        result[key + "_random"] = control.tolist()
-    return result
 
 
 def _summary(rows):
@@ -80,12 +54,17 @@ def _by(rows, field):
 
 
 def diagnose(preferences_dir, features, checkpoint, split="validation", batch_size=16, *,
-             step_norm=0.05, xyz_limit=1.0, seed=7, include_replay=False, object_pair=None):
+             step_norm=0.05, xyz_limit=1.0, seed=7, include_replay=False, object_pair=None,
+             guidance_axes="xyz", guidance_steps=5):
     """Diagnose every selected swap. Exclude invalid baselines only from replay."""
     if split not in ("validation", "test"):
         raise ValueError("Use a held-out validation or test split")
     if batch_size < 1 or seed < 0:
         raise ValueError("batch_size must be positive and seed nonnegative")
+    if guidance_axes not in ("xy", "xyz") or type(guidance_steps) is not int or not 1 <= guidance_steps <= 5:
+        raise ValueError("Expected xy/xyz guidance on the first 1 to 5 control steps")
+    if not include_replay and (guidance_axes != "xyz" or guidance_steps != 5):
+        raise ValueError("Guidance masks affect replay only. Supply --replay-output")
     if not np.isfinite([step_norm, xyz_limit]).all() or not 0 < step_norm <= xyz_limit <= 1:
         raise ValueError("Require finite 0 < step_norm <= xyz_limit <= 1 in LIBERO controller units")
     if object_pair is not None and (len(object_pair) != 2 or len(set(object_pair)) != 2):
@@ -114,7 +93,8 @@ def diagnose(preferences_dir, features, checkpoint, split="validation", batch_si
         raise ValueError("LIBERO gradient replay uses 5-step executed windows")
     provenance = {"split": split, "checkpoint_sha256": checkpoint_hash,
                   "preferences_fingerprint": cache.fingerprint, "feature_cache_sha256": cache.sha256,
-                  "step_norm": step_norm, "xyz_limit": xyz_limit, "seed": seed}
+                  "step_norm": step_norm, "xyz_limit": xyz_limit, "seed": seed,
+                  "guidance_axes": guidance_axes, "guidance_steps": guidance_steps}
     records = []
     skipped = []
     peak_xyz = 0.0
@@ -162,10 +142,10 @@ def diagnose(preferences_dir, features, checkpoint, split="validation", batch_si
                     continue
                 # Keep repeated matched windows identical across alternative prompts.
                 row["schema"] = "pick_gradient_replay_v2"
-                identifier = hashlib.sha256(window["window_id"].encode("utf-8")).digest()
-                rng = np.random.default_rng([seed, int.from_bytes(identifier[:8], "little")])
-                row["actions"] = _perturbations(batch["actions"][i], matched[i], alternate[i],
-                                                step_norm, xyz_limit, rng)
+                row["actions"] = _perturbations(
+                    batch["actions"][i], matched[i], alternate[i], step_norm, xyz_limit,
+                    window_rng(seed, window["window_id"]), guidance_axes=guidance_axes,
+                    guidance_steps=guidance_steps)
 
     if file_sha256(checkpoint) != checkpoint_hash or preference_fingerprint(preferences_dir) != cache.fingerprint:
         raise ValueError("Checkpoint or preference indices changed during diagnostics")
@@ -204,7 +184,10 @@ def main(argv=None):
     parser.add_argument("--object-pair", nargs=2, metavar=("ID1", "ID2"),
                         help="Only these two object IDs, in either instruction order")
     parser.add_argument("--replay-output", type=Path, help="Optional JSONL of bounded action variants for replay")
-    parser.add_argument("--step-norm", type=float, default=0.05, help="L2 step budget across the full XYZ window")
+    parser.add_argument("--step-norm", type=float, default=0.05, help="Total L2 budget over the active coordinates")
+    parser.add_argument("--guidance-axes", choices=("xyz", "xy"), default="xyz")
+    parser.add_argument("--guidance-steps", type=int, choices=range(1, 6), default=5,
+                        help="Guide only the first K control steps, then execute the rest unchanged")
     parser.add_argument("--xyz-limit", type=float, default=1.0, help="Absolute per-component XYZ command bound")
     parser.add_argument("--seed", type=int, default=7)
     args = vars(parser.parse_args(argv))
