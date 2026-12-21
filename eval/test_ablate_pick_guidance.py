@@ -74,6 +74,43 @@ class AblationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ablate._directions(self.row)
 
+    def test_old_v2_reports_reuse_verified_plans_without_rewriting_results(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.prepare()
+            originals = {}
+            for name in ("xy05", "xy05_k1", "xy05_k3", "xyz20"):
+                path = self.work / (name + ".json")
+                report = player.replay(self.fx.pref, self.work / (name + ".jsonl"), path,
+                                       env_factory=fixtures.ReplayEnv)
+                del report["guidance_axes"], report["guidance_steps"]
+                path.write_text(json.dumps(report), encoding="utf-8")
+                originals[path] = path.read_bytes()
+            results = ablate.summarize(self.work)
+        for path, data in originals.items():
+            self.assertEqual(path.read_bytes(), data)
+        modes = {(r["config"], r["axes"], r["k"]) for r in results if r["pool"] == "factor"}
+        self.assertIn(("xy05_k1", "xy", 1), modes)
+        self.assertIn(("xy05_k3", "xy", 3), modes)
+
+    def test_legacy_inference_rejects_conflicts_missing_evidence_and_mask_violations(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            manifest = self.prepare()
+            plan = self.work / "xy05_k1.jsonl"
+            report = player.replay(self.fx.pref, plan, self.work / "xy05_k1.json",
+                                   env_factory=fixtures.ReplayEnv)
+        del report["guidance_axes"], report["guidance_steps"]
+        row, = read_jsonl(plan)
+        args = ("xy05_k1", manifest["plans"]["xy05_k1"]["sha256"],
+                {row["pair_id"]: row}, manifest["provenance"])
+        for change in (dict(guidance_axes="xy"), dict(guidance_steps=1),
+                       dict(guidance_axes="xyz", guidance_steps=1), dict(replay_input_sha256="bad"),
+                       dict(checkpoint_sha256="bad"), dict(validate_only=True), dict(step_norm=.1)):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Wrong plan"):
+                ablate._validate_report(dict(report, **change), *args)
+        row["actions"]["matched"][1][0] += 1e-9
+        with self.assertRaisesRegex(ValueError, "outside active"):
+            ablate._validate_report(report, *args)
+
     def test_projected_zero_gradient_has_zero_random_step(self):
         g = np.zeros((5, 3))
         g[:, 2] = 1.

@@ -13,7 +13,7 @@ import shutil
 
 import numpy as np
 
-from eval.replay_pick_guidance import DIRECT_BRANCHES, IDENTITY, V2, _commands
+from eval.replay_pick_guidance import DIRECT_BRANCHES, IDENTITY, V2, _commands, _guidance_mode
 from pick_scorer.common import file_sha256, read_json, read_jsonl, write_json
 from pick_scorer.guidance_actions import perturbations, window_rng
 
@@ -115,11 +115,26 @@ def _variant(row, gradients, name):
 
 def _validate_report(report, name, digest, expected, provenance):
     axes, k, radius = CONFIGS[name]
-    if (report["schema"] != "pick_guidance_replay_v2" or report["validate_only"]
-            or report["input_schema"] != V2 or report["replay_input_sha256"] != digest
-            or report.get("guidance_axes", "xyz") != axes or report.get("guidance_steps", 5) != k
-            or report["step_norm"] != radius or any(report[key] != val for key, val in provenance.items())):
-        raise ValueError("Wrong plan, model, or replay settings for " + name)
+    # Older v2 players executed the plan verbatim but did not echo the mask.
+    # Trust the plan only after checking its hash, provenance and actual deltas.
+    required = dict(provenance, schema="pick_guidance_replay_v2", validate_only=False,
+                    input_schema=V2, replay_input_sha256=digest, step_norm=radius)
+    legacy = "guidance_axes" not in report and "guidance_steps" not in report
+    if not legacy:
+        required.update(guidance_axes=axes, guidance_steps=k)
+    wrong = [key for key, val in required.items() if report.get(key) != val]
+    if not legacy and type(report.get("guidance_steps")) is not int and "guidance_steps" not in wrong:
+        wrong.append("guidance_steps")
+    if wrong:
+        raise ValueError("Wrong plan, model, or replay settings for {}: {}".format(name, ", ".join(wrong)))
+    if not expected:
+        raise ValueError("Empty plan for " + name)
+    plan_fields = dict(provenance, schema=V2, step_norm=radius)
+    for pid, row in expected.items():
+        if (_guidance_mode(row) != (axes, k)
+                or any(row.get(key) != val for key, val in plan_fields.items())):
+            raise ValueError("{}: inconsistent plan settings for {}".format(name, pid))
+        _commands(row, np.asarray(row["actions"]["original"]))
     cases = {r["pair_id"]: r for r in report["cases"]}
     if len(cases) != len(report["cases"]) or cases.keys() != expected.keys():
         raise ValueError(name + " requires the full planned set. Keep pilot reports separate.")
@@ -137,6 +152,8 @@ def _validate_report(report, name, digest, expected, provenance):
                 if not np.isfinite([b["relative_mm"], b["relative_xy_mm"], b["target_mm"],
                                     b["distractor_mm"], *b["endpoint_m"]]).all():
                     raise ValueError("Nonfinite replay measurement")
+    if legacy:
+        print("{}: verified legacy report against plan (axes={}, steps={})".format(name, axes, k))
     return cases
 
 
@@ -249,8 +266,9 @@ def _read_runs(root, manifest):
         digest = file_sha256(plan)
         if digest != manifest["plans"][name]["sha256"]:
             raise ValueError("Plan changed for " + name)
-        expected = {r["pair_id"]: r for r in read_jsonl(plan)}
-        if len(expected) != manifest["plans"][name]["count"]:
+        rows = read_jsonl(plan)
+        expected = {r["pair_id"]: r for r in rows}
+        if len(rows) != len(expected) or len(expected) != manifest["plans"][name]["count"]:
             raise ValueError("Wrong pair count for " + name)
         cases[name] = _validate_report(read_json(path), name, digest, expected, manifest["provenance"])
         measures[name] = {}
