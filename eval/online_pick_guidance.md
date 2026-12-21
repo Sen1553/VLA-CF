@@ -56,7 +56,9 @@ nice -n 10 "$LAB" -u -m eval.main_cf \
 
 ## 核查结果
 
-终端最后打印 `Paired guidance report`。报告位于 `rollouts/pi05/libero_cf_spatial-vision_language-guided-*/paired_guidance.json`，其中 `directories` 给出两组的运行目录。每个目录保留 `videos/*.mp4`、`trajectories/*.json`、`run_config.json` 和 `metrics_summary.json`。
+终端最后打印 `Paired guidance report`。按上面强度 0.1 的命令，报告位于 `rollouts/pi05/xy_unit_s0.1_t0.5_n10_k5_seed7_pick/spatial10-guided-*/paired_guidance.json`，其中 `directories` 给出两组的运行目录。每个目录保留 `videos/*.mp4`、`trajectories/*.json`、`run_config.json` 和 `metrics_summary.json`。旧实验目录无需迁移。
+
+在线评估从服务读取参数，自动生成目录名和视频、轨迹、点云的共同文件名。用 `--args.model_name` 自定义输出时仅替换 `pi05` 这一层。标签 `xy_unit_s5_t0.5_n10_k5_seed7_pick` 表示 XY、单位范数、强度 5、引导时间上限 0.5、去噪 10 次、每轮最多执行 5 步、策略种子 7 和抓取后停用。环境种子与策略种子不同时额外写入 `env`。基线文件用 `baseline_xy_unit_s0_vs5` 表示实际强度 0，对照强度 5。完整指令和模型信息保留在轨迹及运行配置中。
 
 1. 先检查 `valid_pairs=2`、`excluded=0`。错误或初态已满足任务的轨迹不计入配对分母。查看 `episodes.guided` 中的 `guided_queries`、`stop_step`、`reference_step` 和 `post_stop_queries`。未抓起时停用步可以为空。
 2. 将 `stop_minus_reference_steps` 和视频对照。负值表示传感器判定早于仿真参考。所有步号从首次策略动作的 0 开始，排除等待步。轨迹文件 `pick_guidance.queries` 中，触发后的每次请求都应为 `guidance_enabled=false`。若仿真参考和传感器只有一方触发，检查 `stop_without_reference` 和 `reference_without_stop`。

@@ -283,12 +283,24 @@ def eval_libero(args: Args) -> Optional[Dict]:
     task_metric_summaries = {}
 
     global exp_name
-    modality_suffix = f"-{input_modality}" if input_modality is not None else ""
-    policy_suffix = f"-{policy_mode}" if policy_mode in ("cag_tf", "cag_va") else ""
+    stamp = datetime.now().strftime('%Y%m%d%H%M%S%f')
     if online_arm:
-        policy_suffix += "-" + online_arm
-    exp_name = f"{args.task_suite_name}{modality_suffix}{policy_suffix}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}"
-    save_path = f"rollouts/{model_name}/{exp_name}"
+        group, rollout_tag = online.output_tags(args, server_metadata, online_arm)
+        # Keep exported Windows paths short. The unabbreviated prompt, task
+        # catalog and model metadata are still saved alongside the trajectories.
+        suite_tag = args.task_suite_name[len("libero_cf_"):]
+        last_task = args.starting_task_id + args.num_tasks if args.num_tasks else num_tasks_in_suite
+        tasks = f"{suite_tag}{args.starting_task_id + 1:02d}"
+        if last_task != args.starting_task_id + 1:
+            tasks += f"-{last_task:02d}"
+        last_init = args.init_state_start + args.num_trials_per_task - 1
+        exp_name = f"{tasks}-{online_arm}-i{args.init_state_start:03d}-{last_init:03d}-{stamp}"
+        save_path = f"rollouts/{model_name}/{group}/{exp_name}"
+    else:
+        modality_suffix = f"-{input_modality}" if input_modality is not None else ""
+        policy_suffix = f"-{policy_mode}" if policy_mode in ("cag_tf", "cag_va") else ""
+        exp_name = f"{args.task_suite_name}{modality_suffix}{policy_suffix}-{stamp}"
+        save_path = f"rollouts/{model_name}/{exp_name}"
     video_out_path = f"{save_path}/videos"
     eef_pointcloud_out_path = f"{save_path}/eef_pointclouds"
     trajectory_out_path = f"{save_path}/trajectories"
@@ -670,7 +682,8 @@ def eval_libero(args: Args) -> Optional[Dict]:
             if outcome_metrics_enabled:
                 if episode_metrics["status"] != "valid":
                     suffix = episode_metrics["status"]
-                video_name = f"rollout_{task_segment}_{episode_idx:03d}_{episode_metrics['outcome']}.mp4"
+                segment = f"{suite_tag}{task_id + 1:02d}_{rollout_tag}" if online_arm else task_segment
+                video_name = f"rollout_{segment}_{episode_idx:03d}_{episode_metrics['outcome']}.mp4"
             elif len(selected_conditions) > 0:
                 if suffix == "success":
                     video_name = f"rollout_{task_segment}_{episode_idx:03d}_{suffix}_({success_cond}).mp4"

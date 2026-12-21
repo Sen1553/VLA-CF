@@ -110,6 +110,32 @@ def check_server(args, server, outcome_metrics_enabled):
     return arm
 
 
+def output_tags(args, server, arm):
+    """Name both arms from the actual server configuration, including a disabled baseline."""
+    def number(value):
+        # Keep distinct settings distinct while spelling 5.0 as 5.
+        value = float(value)
+        if not np.isfinite(value) or value < 0:
+            raise ValueError("Invalid guidance setting")
+        return str(int(value)) if value.is_integer() else str(value)
+
+    strength = number(server["guidance_strength"])
+    policy_seed = int(server["seed"])
+    seed = f"seed{policy_seed}"
+    if args.seed != policy_seed:
+        seed += f"_env{args.seed}"
+    prefix = f'{server["guidance_axes"]}_{server["guidance_normalization"]}'
+    suffix = (f't{number(server["guidance_max_time"])}_n{int(server["sampling_num_steps"])}'
+              f'_k{args.replan_steps}_{seed}_pick')
+    group = f"{prefix}_s{strength}_{suffix}"
+    # The baseline uses the unmodified sampler even when its server has a
+    # positive strength. Keep the comparison value for exported media.
+    tag = group
+    if arm == "baseline" and strength != "0":
+        tag = f"{prefix}_s0_vs{strength}_{suffix}"
+    return group, f"{arm}_{tag}"
+
+
 class OnlineEpisode:
     def __init__(self, arm, spec, initial_state, scene_restriction=None):
         source = spec["original_training"]

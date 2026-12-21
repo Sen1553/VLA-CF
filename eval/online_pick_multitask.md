@@ -55,8 +55,8 @@ prior 的任务来自先前采集范围，其中 Spatial10 已从 Scorer 训练�
 将 `eval/summarize_online_guidance.py` 同步到 Ubuntu 对应目录后执行，或将完整的两组 rollout 目录同步回 Windows 后使用本地 Python。脚本仅依赖标准库。每个引导目录和配对的基线目录需保持原名、位于同一父目录。可通过 `--csv 新文件名.csv` 另存逐初态明细。
 
 ```bash
-"$LAB" eval/summarize_online_guidance.py rollouts/xy010_prior
-"$LAB" eval/summarize_online_guidance.py rollouts/xy010_new
+"$LAB" eval/summarize_online_guidance.py rollouts/xy010_prior/xy_unit_s0.1_t0.5_n10_k5_seed7_pick
+"$LAB" eval/summarize_online_guidance.py rollouts/xy010_new/xy_unit_s0.1_t0.5_n10_k5_seed7_pick
 ```
 
 - `Pick` 和 `Place` 分别表示首次抓对率和最终按指令放置成功率，均从基线指向引导。`d_pp` 是首次抓对率的百分点变化。两组均有效才计入分母，未抓起仍参与统计。

@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from eval import online_pick_guidance as online
+from eval.summarize_online_guidance import load_pairs
 from eval.test_task_outcome_metrics import CONDITIONS_DIR, load_evaluator_definitions, read_json
 
 
@@ -52,6 +53,24 @@ class PickStopTest(unittest.TestCase):
         for server in ({}, dict(metadata(), guidance_strength=0), dict(metadata(), scorer_state_mode="full")):
             with self.assertRaises(ValueError):
                 online.check_server(args, server, True)
+
+
+class OutputTagsTest(unittest.TestCase):
+    def test_settings_and_arms_have_unambiguous_tags(self):
+        args = SimpleNamespace(seed=7, replan_steps=5)
+        small, _ = online.output_tags(args, dict(metadata(), guidance_strength=.5), "guided")
+        server = dict(metadata(), guidance_strength=5.0)
+        group, guided = online.output_tags(args, server, "guided")
+        self.assertNotEqual(small, group)
+        self.assertEqual(group, "xy_unit_s5_t0.5_n10_k5_seed7_pick")
+        self.assertEqual(guided, "guided_" + group)
+        self.assertEqual(online.output_tags(args, server, "baseline"),
+                         (group, "baseline_xy_unit_s0_vs5_t0.5_n10_k5_seed7_pick"))
+        args.seed = 42
+        server.update(guidance_strength=0., guidance_max_time=.25, guidance_axes="xyz",
+                      guidance_normalization="capped")
+        self.assertEqual(online.output_tags(args, server, "baseline")[1],
+                         "baseline_xyz_capped_s0_t0.25_n10_k5_seed7_env42_pick")
 
 
 class PairedRolloutTest(unittest.TestCase):
@@ -121,7 +140,7 @@ class PairedRolloutTest(unittest.TestCase):
             actions[:, 0] = float(request["guidance_enabled"])
             return {"actions": actions}
 
-        client = SimpleNamespace(get_server_metadata=metadata, infer=infer)
+        client = SimpleNamespace(get_server_metadata=lambda: dict(metadata(), guidance_strength=5.), infer=infer)
         benchmark = SimpleNamespace(name=suite, n_tasks=15, get_task=lambda i: task if i == 9 else None,
                                     get_task_init_states=lambda i: np.arange(50)[:, None])
         ns.update({
@@ -147,7 +166,16 @@ class PairedRolloutTest(unittest.TestCase):
                     ns["eval_libero"](args)
                 self.assertEqual(pause.call_count, 16)
                 self.assertEqual(check.call_count, 18)
-                report = read_json(next(Path("rollouts").rglob("paired_guidance.json")))
+                group = Path("rollouts/pi05/xy_unit_s5_t0.5_n10_k5_seed7_pick")
+                report = read_json(group / "spatial10-guided-i020-021-time" / "paired_guidance.json")
+                rows, excluded, settings = load_pairs([group])
+                self.assertEqual((len(rows), excluded, settings["guidance_strength"]), (2, 0, 5.))
+                stems = {p.stem for p in group.glob("*/trajectories/*.json")}
+                self.assertEqual(len(stems), 4)
+                self.assertIn("rollout_spatial10_guided_xy_unit_s5_t0.5_n10_k5_seed7_pick_020_following_only", stems)
+                self.assertIn("rollout_spatial10_baseline_xy_unit_s0_vs5_t0.5_n10_k5_seed7_pick_020_deviation_only", stems)
+                for writer, index in ((ns["imageio"].mimwrite, 0), (ns["_save_points_as_ply"], 1)):
+                    self.assertEqual({call.args[index].stem for call in writer.call_args_list}, stems)
             finally:
                 os.chdir(previous)
         self.assertEqual(report["wrong_to_correct"], 2)
