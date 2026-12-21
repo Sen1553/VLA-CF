@@ -33,8 +33,17 @@ def _read(path, guided):
         method = server.pop("guidance", None)
         if (type(strength) not in (int, float) or not math.isfinite(strength)
                 or (strength <= 0 if guided else strength != 0)
-                or (method not in ("direct_xyz", "contrastive_xyz") if guided else method != "disabled")):
+                or (method not in ("direct_xy", "direct_xyz", "contrastive_xyz") if guided else method != "disabled")):
             raise ValueError(f"{path}: expected baseline strength 0 or positive guided strength in the correct arm")
+        # Legacy XYZ reports lack all three fields. Keep the new fields in
+        # server so baseline and guided runs must declare the same protocol.
+        if method == "direct_xy" or any(k in server for k in (
+                "guidance_axes", "guidance_normalization", "guidance_stop")):
+            axes = server.get("guidance_axes")
+            if (axes not in ("xy", "xyz") or (guided and method != "direct_" + axes)
+                    or server.get("guidance_normalization") not in ("unit", "capped")
+                    or server.get("guidance_stop") != "client_pick_complete_v1"):
+                raise ValueError(f"{path}: inconsistent guidance axes, normalization or stop protocol")
         # Only the legacy contrastive service needs a fixed two-prompt catalog.
         prompts = server.get("guidance_prompts")
         if method == "contrastive_xyz" or prompts is not None:

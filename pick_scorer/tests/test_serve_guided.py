@@ -39,7 +39,7 @@ class GuidanceTests(unittest.TestCase):
         @jax.jit
         def direction(t):
             return _flow_direction(x, v, t, gradient=lambda raw: raw, offset=scale / 5,
-                                   scale=scale, strength=0.2, max_time=0.5)
+                                   scale=scale, strength=0.2, max_time=0.5, axes="xyz", normalization="capped")
 
         np.testing.assert_array_equal(direction(0.6), np.zeros_like(x))
         # t=.5 gives a zero clean estimate. Raw actions are .1, so the
@@ -50,6 +50,33 @@ class GuidanceTests(unittest.TestCase):
         dt = -0.1
         np.testing.assert_allclose(x + dt * (v - direction(0.5)) - (x + dt * v),
                                    -dt * expected, atol=1e-7)
+
+    def test_unit_projects_before_normalizing_and_gates_last_five_updates(self):
+        x = jnp.zeros((3, 10, 32))
+        scale = jnp.tile(jnp.array([2., 4., 1., 1., 1., 1., 1.]), (10, 1))
+        # The active gradient has norm 0.05 for sample zero and 5 for
+        # sample one. Its large Z/rotation entries must not affect either.
+        g = jnp.full((3, 5, 7), 500.).at[:, :, :2].set(0.)
+        g = g.at[:, 0, 0].set(jnp.array([0.015, 1.5, 1e-11]))
+        g = g.at[:, 4, 1].set(jnp.array([0.01, 1., 1e-11]))
+
+        @jax.jit
+        def direction(t):
+            return _flow_direction(x, x, t, gradient=lambda raw: g, offset=scale * 0.,
+                                   scale=scale, strength=0.2, max_time=0.5)
+
+        expected = np.zeros(x.shape, np.float32)
+        expected[:2, 0, 0] = .12
+        expected[:2, 4, 1] = .16
+        time = np.float32(1.)
+        for step in range(10):
+            np.testing.assert_allclose(direction(time), expected if step >= 5 else 0., atol=1e-7)
+            time -= np.float32(.1)
+
+    def test_invalid_modes_rejected_before_model_loading(self):
+        for options in ({"axes": "yz"}, {"normalization": "none"}):
+            with self.subTest(**options), self.assertRaisesRegex(ValueError, "normalization"):
+                serve_guided.GuidedPickPolicy(None, ".", ".", **options)
 
     def test_zero_gradient_and_large_gradient_are_bounded_per_observation(self):
         x = jnp.zeros((2, 10, 32))
@@ -62,6 +89,7 @@ class GuidanceTests(unittest.TestCase):
         # Stand-ins for NNX, the policy and scorer. Exercise actual pooling,
         # branch selection, RNG handling and action-space conversion.
         encoded = []
+        original_requests = []
         metadata = {"encoder": dict(config_name="pi05_libero", pool_grid=1, hidden_dim=1),
                     "model_config": dict(action_mode="full", horizon=5, context_dim=1),
                     "preferences_fingerprint": "index"}
@@ -79,6 +107,7 @@ class GuidanceTests(unittest.TestCase):
             metadata = {"model_backend": "jax"}
 
             def infer(self, request):
+                original_requests.append(request)
                 self._rng, rng = jax.random.split(self._rng)
                 return self._output_transform({"actions": jax.random.normal(rng, (1, 10, 32))[0]})
 
@@ -95,7 +124,7 @@ class GuidanceTests(unittest.TestCase):
             return SimpleNamespace(policy=Policy(), metadata=metadata["encoder"])
 
         def gradient(context, mask, state, raw):
-            return jnp.full_like(raw, context[0, -1, 0])
+            return jnp.full_like(raw, context[0, -1, 0] + state[0, 0])
 
         scorer = SimpleNamespace(config=SimpleNamespace(state_mode="none"), metadata=metadata,
                                  action_gradient=gradient)
@@ -103,27 +132,55 @@ class GuidanceTests(unittest.TestCase):
                    "openpi.models.model": SimpleNamespace(Observation=SimpleNamespace(from_dict=lambda d: d))}
         request = {"observation/image": np.zeros((2, 2, 3), np.uint8),
                    "observation/wrist_image": np.zeros((2, 2, 3), np.uint8),
-                   "observation/state": np.zeros(8, np.float32), "guidance_query_key": 2**32 - 1, "prompt": "pick A"}
+                   "observation/state": np.ones(8, np.float32), "guidance_query_key": 2**32 - 1, "prompt": "pick A"}
         with patch.dict(sys.modules, modules), patch.multiple(
                 serve_guided, Pi05Encoder=encoder, file_sha256=lambda _: "hash",
                 preference_fingerprint=lambda _: "index", load_checkpoint=lambda _: (None, None, metadata)
         ), patch("pick_scorer.inference.PickScorer", return_value=scorer):
             baseline = serve_guided.GuidedPickPolicy(".", ".", ".", strength=0)
             guided = serve_guided.GuidedPickPolicy(None, ".", ".", strength=0.1)
-            self.assertEqual(guided.metadata["guidance"], "direct_xyz")
+            self.assertEqual(baseline.metadata["guidance"], "disabled")
+            self.assertEqual(guided.metadata["guidance"], "direct_xy")
+            for policy in (baseline, guided):
+                self.assertEqual(policy.metadata["guidance_axes"], "xy")
+                self.assertEqual(policy.metadata["guidance_normalization"], "unit")
+                self.assertEqual(policy.metadata["guidance_stop"], "client_pick_complete_v1")
+                self.assertEqual(policy.metadata["guidance_max_time"], .5)
             self.assertNotIn("guidance_prompts", guided.metadata)
             x = baseline.infer(request)["actions"]
             a = guided.infer(request)["actions"]
+            # Post-pick requests bypass the scorer. A new episode is guided
+            # again without needing a server reset or a second context pass.
+            stopped = dict(request, guidance_enabled=False)
+            np.testing.assert_array_equal(guided.infer(stopped)["actions"], x)
+            self.assertFalse(stopped["guidance_enabled"])
+            self.assertIn("guidance_query_key", stopped)
+            for received in original_requests:
+                self.assertNotIn("guidance_enabled", received)
+                self.assertNotIn("guidance_query_key", received)
             b = guided.infer(dict(request, prompt="pick B"))["actions"]
-            c = guided.infer(dict(request, prompt="please pick C"))["actions"]
+            c = guided.infer(dict(request, prompt="please pick C", guidance_enabled=True))["actions"]
             self.assertEqual(encoded, ["pick A", "pick B", "please pick C"])
-            # Independent scores need not induce opposite, equal-size gradients.
-            np.testing.assert_allclose((a - x)[:5, :3], 0.00125, atol=3e-7)
-            np.testing.assert_allclose((b - x)[:5, :3], -0.000625, atol=3e-7)
+            expected = np.zeros_like(x)
+            expected[:5, :2] = .1 * .1 / np.sqrt(10)
+            np.testing.assert_allclose(a - x, expected, atol=3e-7)
+            np.testing.assert_allclose(b - x, -expected, atol=3e-7)
             np.testing.assert_array_equal(c, x)
+            # Old magnitude-preserving XYZ mode is still available explicitly.
+            legacy = serve_guided.GuidedPickPolicy(None, ".", ".", strength=.1, axes="xyz",
+                                                   normalization="capped")
+            self.assertEqual(legacy.metadata["guidance"], "direct_xyz")
+            np.testing.assert_allclose((legacy.infer(request)["actions"] - x)[:5, :3], 0.00125, atol=3e-7)
             ordinary = dict(request)
             ordinary.pop("guidance_query_key")
+            np.testing.assert_array_equal(jax.random.key_data(guided.policy._rng),
+                                          jax.random.key_data(guided.seed_key))
+            np.testing.assert_array_equal(guided.infer(dict(ordinary, guidance_enabled=False))["actions"],
+                                          baseline.infer(ordinary)["actions"])
             self.assertEqual(guided.infer(ordinary)["actions"].shape, (10, 7))
+            for invalid in (0, "false", None):
+                with self.subTest(flag=invalid), self.assertRaisesRegex(ValueError, "guidance_enabled"):
+                    guided.infer(dict(request, guidance_enabled=invalid))
             with self.assertRaisesRegex(ValueError, "nonempty"):
                 guided.infer(dict(ordinary, prompt="    "))
             self.assertFalse(np.array_equal(baseline.infer(dict(request, guidance_query_key=0))["actions"], x))

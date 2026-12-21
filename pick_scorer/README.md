@@ -4,6 +4,8 @@
 
 **跨套件训练** 见[几何规则和 VLM 分阶段标注](../eval/build_vlm_preferences.md)和[整任务留出及动作消融](holdout.md)。新版索引按任务、偏好类型、正目标、阶段、轨迹、窗口逐级均衡采样。评估按任务区分同名目标。三个 suite 共用同一个评分头，训练命令指定 `--state-mode none`。
 
+**在线闭环验证** 见 [π0.5 在线抓取引导与配对验证](../eval/online_pick_guidance.md)。使用单条指令、前 5 步 XY 单位梯度、去噪后半程引导。检测到稳定抬升后切回原始策略，继续执行放置。
+
 **旧版单任务实验** 见 [早期窗口、无本体评分头与 Flow Matching 引导](selection_guide.md)。从原始 HDF5 重建索引后，使用同一份新版 `openpi-cf` 导出特征、训练并启动专用引导服务。梯度和仿真回放见 [验证指南](../eval/pick_guidance_validation.md)。
 
 ## 模型与输入

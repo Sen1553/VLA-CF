@@ -46,6 +46,13 @@ class Args:
     replan_steps: int = 5
     hide_grasped_object: bool = True
     starting_task_id: int = 0
+    num_tasks: Optional[int] = None
+    init_state_start: int = 0
+    # auto keeps ordinary servers unchanged. paired compares baseline and
+    # guided serially on the same initial states with one guided server.
+    guidance_arm: str = "auto"
+    # Pause between queries, check Linux memory/taint and use a single encoder thread.
+    low_load: bool = False
     # Validate server-side masking; observations and prompts are not changed here.
     expected_modality: Optional[InputModality] = None
     # Verify the server's inference mode; this does not switch the server's policy.
@@ -216,7 +223,23 @@ def _log_task_outcomes(summary):
         )
 
 
-def eval_libero(args: Args) -> None:
+def eval_libero(args: Args) -> Optional[Dict]:
+    if args.guidance_arm == "paired":
+        if __package__:
+            from .online_pick_guidance import run_pair
+        else:
+            from online_pick_guidance import run_pair
+        return run_pair(args, eval_libero)
+    if args.init_state_start < 0 or args.num_trials_per_task < 1 or args.starting_task_id < 0:
+        raise ValueError("Use nonnegative start indices and at least one trial")
+    if args.low_load:
+        import time
+        if __package__:
+            from .collect_pick_data import _check_linux_host
+        else:
+            from collect_pick_data import _check_linux_host
+        _check_linux_host()
+        args = dataclasses.replace(args, stop_on_error=True)
     # Set random seed
     np.random.seed(args.seed)
 
@@ -226,6 +249,8 @@ def eval_libero(args: Args) -> None:
     # Resolve aliases before looking up condition files and naming rollout directories.
     args = dataclasses.replace(args, task_suite_name=task_suite.name)
     num_tasks_in_suite = task_suite.n_tasks
+    if args.num_tasks is not None and not 1 <= args.num_tasks <= num_tasks_in_suite - args.starting_task_id:
+        raise ValueError("Requested task range exceeds suite")
     logging.info(f"Task suite: {args.task_suite_name}")
     logging.info(f"Number of tasks in suite: {num_tasks_in_suite}")
 
@@ -242,6 +267,14 @@ def eval_libero(args: Args) -> None:
     outcome_metrics_enabled = args.use_custom_conditions and args.task_suite_name in (
         "libero_cf_object", "libero_cf_spatial", "libero_cf_ood",
     )
+    online_arm = None
+    online_records = []
+    if args.guidance_arm != "auto" or (isinstance(server_metadata, dict) and server_metadata.get("guidance_stop")):
+        if __package__:
+            from . import online_pick_guidance as online
+        else:
+            import online_pick_guidance as online
+        online_arm = online.check_server(args, server_metadata, outcome_metrics_enabled)
     task_metadata = {}
     if outcome_metrics_enabled:
         task_metadata = _task_metrics.load_task_metadata(
@@ -252,6 +285,8 @@ def eval_libero(args: Args) -> None:
     global exp_name
     modality_suffix = f"-{input_modality}" if input_modality is not None else ""
     policy_suffix = f"-{policy_mode}" if policy_mode in ("cag_tf", "cag_va") else ""
+    if online_arm:
+        policy_suffix += "-" + online_arm
     exp_name = f"{args.task_suite_name}{modality_suffix}{policy_suffix}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}"
     save_path = f"rollouts/{model_name}/{exp_name}"
     video_out_path = f"{save_path}/videos"
@@ -325,6 +360,8 @@ def eval_libero(args: Args) -> None:
     for task_id in tqdm.tqdm(range(num_tasks_in_suite)):
         if task_id < args.starting_task_id:
             continue
+        if args.num_tasks is not None and task_id >= args.starting_task_id + args.num_tasks:
+            break
         # Get task
         task = task_suite.get_task(task_id)
         if task_step_limit is not None:
@@ -333,6 +370,9 @@ def eval_libero(args: Args) -> None:
 
         # Get default LIBERO initial states
         initial_states = task_suite.get_task_init_states(task_id)
+        trial_end = args.init_state_start + args.num_trials_per_task
+        if trial_end > len(initial_states):
+            raise ValueError(f"Requested states through {trial_end - 1}, task {task_id} has {len(initial_states)}")
 
         # Initialize LIBERO environment and task description
         env, task_description = _get_libero_env(task, LIBERO_ENV_RESOLUTION, args.seed)
@@ -389,7 +429,7 @@ def eval_libero(args: Args) -> None:
         # Start episodes
         task_episodes, task_successes = 0, 0
         task_touches = 0
-        for episode_idx in tqdm.tqdm(range(args.num_trials_per_task)):
+        for episode_idx in tqdm.tqdm(range(args.init_state_start, trial_end)):
             logging.info(f"\nTask description: {task_description}")
 
             # Initialize all per-episode state before reset/inference can fail.
@@ -402,7 +442,13 @@ def eval_libero(args: Args) -> None:
             baseline_checked = False
             episode_metrics = None
             action_plan = collections.deque()
+            experiment = None
+            if online_arm:
+                experiment = online.OnlineEpisode(online_arm, task_spec, initial_states[episode_idx],
+                                                  server_metadata.get("scene_id"))
             try:
+                if experiment:
+                    env.seed(args.seed)
                 env.reset()
                 obs = env.set_init_state(initial_states[episode_idx])
             except Exception as exc:
@@ -442,6 +488,9 @@ def eval_libero(args: Args) -> None:
                             logging.error("Candidate goal already holds before policy actions: %s", baseline)
                             break
 
+                    if experiment and t == args.num_steps_wait:
+                        experiment.begin(env, obs)
+
                     # Get preprocessed image
                     # IMPORTANT: rotate 180 degrees to match train preprocessing
                     img = np.ascontiguousarray(obs["agentview_image"][::-1, ::-1])
@@ -480,7 +529,14 @@ def eval_libero(args: Args) -> None:
                         }
 
                         # Query model to get action
+                        if experiment:
+                            element.update(experiment.request(t - args.num_steps_wait))
+                        if args.low_load:
+                            time.sleep(0.25)
+                            _check_linux_host()
                         action_chunk = client.infer(element)["actions"]
+                        if experiment and (action_chunk.shape != (10, 7) or not np.isfinite(action_chunk).all()):
+                            raise ValueError("Expected a finite (10, 7) pi05_libero action chunk")
 
                         if action_chunk.ndim == 1:
                             action_chunk = action_chunk.reshape(1, -1)
@@ -495,6 +551,8 @@ def eval_libero(args: Args) -> None:
 
                     # Execute action in environment
                     obs, reward, done, info = env.step(action.tolist())
+                    if experiment:
+                        experiment.after_action(t - args.num_steps_wait, obs, action[6], action_plan)
                     # Best-effort touch detection after sim step
                     try:
                         if len(selected_conditions) > 0:
@@ -667,6 +725,11 @@ def eval_libero(args: Args) -> None:
                     episode_summary.update(episode_metrics)
                     episode_summary["touch_error"] = touch_error
                     episode_summary["raw_condition_results"] = cond_results
+                if experiment:
+                    record = experiment.result(task_id, episode_idx, episode_metrics)
+                    episode_summary["pick_guidance"] = dict(record, queries=experiment.queries)
+                    online_records.append(record)
+                    logging.info("Pick guidance: %s", record)
                 with open(traj_path, "w", encoding="utf-8") as fjson:
                     json.dump(episode_summary, fjson, indent=2)
                 logging.info(f"Wrote episode trajectory to {traj_path}")
@@ -681,6 +744,7 @@ def eval_libero(args: Args) -> None:
                     imageio.mimwrite(
                         pathlib.Path(video_out_path) / video_name,
                         [np.asarray(x) for x in replay_images], fps=10,
+                        **({"output_params": ["-threads", "1"]} if args.low_load else {}),
                     )
             except Exception:
                 if not outcome_metrics_enabled:
@@ -733,6 +797,9 @@ def eval_libero(args: Args) -> None:
     elif conditions_db is None:
         logging.info(f"Total success rate: {float(total_successes) / float(total_episodes)}")
         logging.info(f"Total episodes: {total_episodes}")
+    if online_arm:
+        settings = {key: server_metadata[key] for key in online.SERVER_SETTINGS}
+        return dict(directory=save_path, settings=settings, episodes=online_records)
 
 
 def _get_libero_env(task, resolution, seed):

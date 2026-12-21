@@ -70,6 +70,44 @@ class ComparePickGuidanceTest(unittest.TestCase):
         self.assertEqual(result["delta_pp"], dict(correct_pick_rate=0, wrong_object_rate=0, no_pick_rate=0))
         self.assertNotIn("both_correct_rate", result["baseline"])
 
+    def test_direct_axes_and_normalization_are_paired_including_baseline(self):
+        for axes, normalization in (("xy", "unit"), ("xyz", "capped")):
+            settings = dict(guidance_axes=axes, guidance_normalization=normalization,
+                            guidance_stop="client_pick_complete_v1")
+            for path in self.base + self.guided:
+                self.update_server(path, guidance="direct_" + axes if path in self.guided else "disabled",
+                                   **settings)
+            result = comparison.compare(self.base, self.guided[::-1])
+            self.assertEqual(result["guided"]["guidance"], "direct_" + axes)
+            self.assertEqual(result["baseline"]["guidance"], "disabled")
+            for k, v in settings.items():
+                self.assertEqual(result["server"][k], v)
+            self.update_server(self.base[1], guidance_normalization="unit" if normalization == "capped" else "capped")
+            with self.assertRaisesRegex(ValueError, "settings"):
+                comparison.compare(self.base, self.guided)
+
+    def test_reject_incomplete_or_conflicting_modes(self):
+        path = self.guided[0]
+        self.update_server(path, guidance="direct_xy")
+        with self.assertRaisesRegex(ValueError, "axes"):
+            comparison.compare(self.base[:1], self.guided[:1])
+        settings = dict(guidance="direct_xy", guidance_axes="xy", guidance_normalization="unit",
+                        guidance_stop="client_pick_complete_v1")
+        self.update_server(path, **settings)
+        # The old baseline has no axes or normalization metadata.
+        with self.assertRaisesRegex(ValueError, "settings"):
+            comparison.compare(self.base[:1], self.guided[:1])
+        for change in (dict(guidance="direct_xyz"), dict(guidance="contrastive_xyz"),
+                       dict(guidance_axes="z"), dict(guidance_normalization="unknown"),
+                       dict(guidance_stop="unknown")):
+            with self.subTest(change=change):
+                self.update_server(path, **{**settings, **change})
+                with self.assertRaisesRegex(ValueError, "axes"):
+                    comparison.compare(self.base[:1], self.guided[:1])
+        self.update_server(self.base[0], guidance_axes="xy")
+        with self.assertRaisesRegex(ValueError, "axes"):
+            comparison.compare(self.base[:1], self.guided[:1])
+
     def test_three_targets(self):
         self.harness.conditions["libero_cf_object/task_1.bddl"].append("in basket_1 region")
         self.collect({"basket_1": "lift the basket"})

@@ -1,0 +1,207 @@
+"""Full-episode LIBERO evaluation with a latched, proprioception-only stop."""
+
+from collections import deque
+import dataclasses
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+
+if __package__:
+    from . import collect_pick_data as picks
+else:
+    import collect_pick_data as picks
+
+
+class PickStop:
+    """Use only Panda finger positions, the last command and EEF height.
+
+    All distances are metres. The first stable lift ends guidance for this
+    episode, including transport, release and any subsequent recovery.
+    """
+
+    def __init__(self, initial_z):
+        self.previous_z = float(initial_z)
+        self.floor = None
+        self.recent = deque(maxlen=5)
+        self.stop_step = None
+
+    def update(self, step, gripper_qpos, command, eef_z):
+        """Return True only on the transition, after executing action step."""
+        if self.stop_step is not None:
+            return False
+        fingers = np.asarray(gripper_qpos, dtype=float)
+        if fingers.shape != (2,) or not np.isfinite([*fingers, command, eef_z, self.previous_z]).all():
+            raise ValueError("Expected finite Panda finger positions, gripper command and EEF height")
+        previous_z, self.previous_z = self.previous_z, float(eef_z)
+        if command <= 0:
+            self.floor = None
+            self.recent.clear()
+            return False
+        self.floor = min(previous_z if self.floor is None else self.floor, self.previous_z)
+        width = abs(fingers[0] - fingers[1])
+        self.recent.append((width, self.previous_z))
+        if len(self.recent) < self.recent.maxlen:
+            return False
+        openings, heights = zip(*self.recent)
+        if (min(openings) >= 0.003 and max(openings) <= 0.075
+                and max(openings) - min(openings) <= 0.002
+                and min(heights) - self.floor >= 0.030):
+            self.stop_step = step
+            return True
+        return False
+
+
+class FirstPickMetric:
+    """The collector's simulator reference, independent of the online switch."""
+
+    def __init__(self, env, target):
+        self.target = target
+        self.evidence = picks.PickEvidence(env)
+        if target not in self.evidence.object_names:
+            raise ValueError("Missing requested object in simulation: " + target)
+        self.detector = picks.StablePickDetector(self.evidence.positions(), picks.Args())
+        self.step = self.picked = None
+        self.outcome = "no_pick"
+
+    def observe(self, step, obs, command):
+        if self.step is not None:
+            return
+        reason, index, _, _ = self.detector.update(
+            self.evidence.positions(), self.evidence.contacts(), obs["robot0_eef_pos"],
+            eef_quat=obs["robot0_eef_quat"], gripper_command=command)
+        if reason:
+            self.step = step
+            if index is None:
+                self.outcome = "ambiguous"
+            else:
+                self.picked = self.evidence.object_names[index]
+                self.outcome = "correct" if self.picked == self.target else "wrong"
+
+
+SERVER_SETTINGS = (
+    "guidance", "guidance_axes", "guidance_normalization", "guidance_strength",
+    "guidance_max_time", "guidance_rng", "guidance_stop", "sampling_num_steps",
+    "scorer_state_mode", "scorer_sha256", "seed",
+)
+
+
+def check_server(args, server, outcome_metrics_enabled):
+    if not outcome_metrics_enabled or args.replan_steps != 5:
+        raise ValueError("Online pick evaluation needs CF Object/Spatial/OOD, custom conditions and 5-step replanning")
+    if (not isinstance(server, dict) or not all(k in server for k in SERVER_SETTINGS)
+            or server.get("guidance_stop") != "client_pick_complete_v1"
+            or server.get("guidance_rng") != "per_query_v1"
+            or server.get("guidance_axes") not in ("xy", "xyz")
+            or server.get("guidance_normalization") not in ("unit", "capped")
+            or server.get("scorer_state_mode") != "none"
+            or server.get("input_modality") != "vision_language"
+            or server.get("sampling_num_steps") != 10):
+        raise ValueError("Expected the updated pick_scorer.serve_guided and a state-free Scorer")
+    arm = args.guidance_arm
+    if arm == "auto":
+        arm = "guided" if server["guidance_strength"] > 0 else "baseline"
+    if arm not in ("baseline", "guided"):
+        raise ValueError("Choose auto, baseline, guided or paired for guidance_arm")
+    if arm == "guided" and not (server["guidance_strength"] > 0
+                                and server["guidance"] == "direct_" + server["guidance_axes"]):
+        raise ValueError("Guided evaluation requires a positive --strength on the server")
+    return arm
+
+
+class OnlineEpisode:
+    def __init__(self, arm, spec, initial_state, scene_restriction=None):
+        source = spec["original_training"]
+        scene = source["suite"] + "/" + source["task"]
+        if scene_restriction not in (None, scene):
+            raise ValueError("Scene differs from the guided server restriction")
+        digest = hashlib.sha256(np.asarray(initial_state, dtype="<f8").tobytes()).hexdigest()
+        self.group = scene + "/" + digest
+        self.arm = arm
+        self.target = spec["following_condition"].split()[1]
+        self.queries = []
+        self.stop = self.metric = None
+        self.discarded = 0
+
+    def begin(self, env, obs):
+        self.stop = PickStop(obs["robot0_eef_pos"][2])
+        self.metric = FirstPickMetric(env, self.target)
+
+    def request(self, step):
+        # No simulator evidence, pick labels or target identity enter the request.
+        fields = {
+            "guidance_enabled": self.arm == "guided" and self.stop.stop_step is None,
+            "guidance_query_key": picks.guidance_query_key(self.group, 0, step),
+        }
+        self.queries.append(dict(fields, step=step))
+        return fields
+
+    def after_action(self, step, obs, command, action_plan):
+        if self.stop.update(step, obs["robot0_gripper_qpos"], command, obs["robot0_eef_pos"][2]):
+            # Apply the same replanning rule in both arms. Never execute the
+            # guided tail of a queued chunk after the first detected lift.
+            self.discarded = len(action_plan)
+            action_plan.clear()
+        self.metric.observe(step, obs, command)
+
+    def result(self, task, init, metrics):
+        valid = metrics["status"] == "valid"
+        stop = self.stop.stop_step if self.stop else None
+        picked = self.metric.step if self.metric else None
+        return dict(
+            arm=self.arm, task_id=task, init_state_id=init, split_group_id=self.group,
+            status=metrics["status"], requested_object=self.target,
+            first_pick=self.metric.outcome if valid else None,
+            picked_object=self.metric.picked if self.metric else None,
+            reference_step=picked, stop_step=stop, discarded_actions=self.discarded,
+            stop_minus_reference_steps=stop - picked if stop is not None and picked is not None else None,
+            following_success=bool(metrics["following"]["success"]) if valid else None,
+            guided_queries=sum(q["guidance_enabled"] for q in self.queries),
+            post_stop_queries=sum(q["step"] > stop for q in self.queries) if stop is not None else 0)
+
+
+def _summary(rows):
+    def rate(count):
+        return count / len(rows) if rows else None
+
+    counts = {key: sum(r["first_pick"] == key for r in rows)
+              for key in ("correct", "wrong", "no_pick", "ambiguous")}
+    return dict(
+        episodes=len(rows), **counts, correct_first_pick_rate=rate(counts["correct"]),
+        following_success_rate=rate(sum(r["following_success"] for r in rows)),
+        stop_count=sum(r["stop_step"] is not None for r in rows),
+        stop_without_reference=sum(r["stop_step"] is not None and r["reference_step"] is None for r in rows),
+        reference_without_stop=sum(r["stop_step"] is None and r["reference_step"] is not None for r in rows),
+        post_stop_queries=sum(r["post_stop_queries"] for r in rows))
+
+
+def run_pair(args, evaluate):
+    """Run two serial arms. Compare only jointly valid episodes on identical inputs."""
+    # Fail on a disabled or out-of-date server before spending time on a baseline.
+    runs = {arm: evaluate(dataclasses.replace(args, guidance_arm=arm))
+            for arm in ("guided", "baseline")}
+    baseline, guided = runs["baseline"], runs["guided"]
+    if baseline["settings"] != guided["settings"]:
+        raise ValueError("Guidance server settings changed between arms")
+    left, right = baseline["episodes"], guided["episodes"]
+    if not left or len(left) != len(right):
+        raise ValueError("Missing paired episodes")
+    pairs = []
+    for b, g in zip(left, right):
+        if any(b[k] != g[k] for k in ("task_id", "init_state_id", "split_group_id", "requested_object")):
+            raise ValueError("Different task, initial state or requested object between arms")
+        if b["status"] == g["status"] == "valid":
+            pairs.append((b, g))
+    report = dict(
+        settings=guided["settings"], requested=len(left), valid_pairs=len(pairs),
+        excluded=len(left) - len(pairs),
+        baseline=_summary([b for b, _ in pairs]), guided=_summary([g for _, g in pairs]),
+        wrong_to_correct=sum(b["first_pick"] == "wrong" and g["first_pick"] == "correct" for b, g in pairs),
+        correct_to_wrong=sum(b["first_pick"] == "correct" and g["first_pick"] == "wrong" for b, g in pairs),
+        directories={arm: run["directory"] for arm, run in runs.items()})
+    path = Path(guided["directory"]) / "paired_guidance.json"
+    print(json.dumps(report, indent=2))
+    report["episodes"] = {arm: run["episodes"] for arm, run in runs.items()}
+    path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+    print("Paired guidance report:", path)

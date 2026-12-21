@@ -1,0 +1,168 @@
+"""Exercise paired full episodes without a renderer or a running policy."""
+
+import contextlib
+import io
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from eval import online_pick_guidance as online
+from eval.test_task_outcome_metrics import CONDITIONS_DIR, load_evaluator_definitions, read_json
+
+
+def metadata():
+    return dict(model_backend="jax", model_type="pi05", scorer_state_mode="none", scorer_sha256="a" * 64,
+                input_modality="vision_language", mask_vision_tokens=False, mask_language_tokens=False,
+                guidance_stop="client_pick_complete_v1", guidance_rng="per_query_v1", seed=7,
+                guidance="direct_xy", guidance_axes="xy", guidance_normalization="unit",
+                guidance_strength=0.1, guidance_max_time=0.5, sampling_num_steps=10)
+
+
+class PickStopTest(unittest.TestCase):
+    def test_stable_lift_latched_until_episode_reset(self):
+        gate = online.PickStop(0.1)
+        for i in range(5):
+            self.assertEqual(gate.update(i, [.002, -.002], .8, .14), i == 4)
+        self.assertFalse(gate.update(5, [.04, -.04], -1., .04))
+        self.assertEqual(gate.stop_step, 4)
+        self.assertIsNone(online.PickStop(0.14).stop_step)
+
+    def test_empty_closure_opening_motion_and_low_lift_do_not_trigger(self):
+        for width, cmd, z in [(0.001, 1., .14), (.08, 1., .14), (.04, -1., .14),
+                              (.04, 1., .12), (None, 1., .14)]:
+            gate = online.PickStop(.1)
+            for i in range(9):
+                gap = width or (.03 + .005 * (i % 2))
+                self.assertFalse(gate.update(i, [gap / 2, -gap / 2], cmd, z))
+
+    def test_reopening_resets_minimum_and_invalid_sensors_fail(self):
+        gate = online.PickStop(.04)
+        for i in range(12):
+            self.assertFalse(gate.update(i, [.02, -.02], -1 if i == 3 else 1, .12))
+        with self.assertRaises(ValueError):
+            gate.update(12, [float("nan"), 0.], 1., .12)
+
+    def test_old_server_and_zero_guidance_fail_before_rollout(self):
+        args = SimpleNamespace(guidance_arm="guided", replan_steps=5)
+        for server in ({}, dict(metadata(), guidance_strength=0), dict(metadata(), scorer_state_mode="full")):
+            with self.assertRaises(ValueError):
+                online.check_server(args, server, True)
+
+
+class PairedRolloutTest(unittest.TestCase):
+    def test_paired_real_evaluator_drops_tail_on_sensor_event_and_continues_to_place(self):
+        ns = load_evaluator_definitions()
+        suite = "libero_cf_spatial"
+        db = read_json(CONDITIONS_DIR / (suite + ".json"))
+        key = next(k for k in db if "/10-" in k)
+        spec = ns["_task_metrics"].load_task_metadata(CONDITIONS_DIR, suite, db)[key]
+        goal = spec["following_condition"]
+        target = goal.split()[1]
+        distractor = next(c.split()[1] for c in spec["conditions"] if c.split()[1] != target)
+        task = SimpleNamespace(problem_folder=suite, bddl_file=key.split("/")[1], language="pick the specified bowl")
+        requests, executed = [], []
+
+        class Env:
+            def __init__(self):
+                self.env = self
+                self.objects_dict = {target: target, distractor: distractor}
+                self.obj_body_id = {target: 0, distractor: 1}
+                self.robots = [SimpleNamespace(gripper=object())]
+                self.sim = SimpleNamespace(data=SimpleNamespace(body_xpos=np.zeros((2, 3))))
+                self.seed = self.set_custom_conditions = self.set_success_any_conditions = Mock()
+                self.close = Mock()
+
+            def reset(self):
+                self.count = -1
+                self.sim.data.body_xpos[:] = 0
+                self.selected = None
+                requests.append([])
+                executed.append([])
+
+            def set_init_state(self, state):
+                assert state[0] in (20, 21)
+                return self.obs()
+
+            def obs(self):
+                return dict(agentview_image=np.zeros((2, 2, 3), np.uint8),
+                            robot0_eye_in_hand_image=np.zeros((2, 2, 3), np.uint8),
+                            robot0_eef_pos=np.array([0., 0., .04 if self.count >= 3 else 0.]),
+                            robot0_eef_quat=np.array([0., 0., 0., 1.]),
+                            robot0_gripper_qpos=np.array([.01, -.01]))
+
+            def _check_grasp(self, gripper, name):
+                return self.selected == name
+
+            def step(self, action):
+                self.count += 1
+                if self.count > 0:
+                    executed[-1].append(action[0])
+                    if self.selected is None:
+                        self.selected = target if action[0] else distractor
+                    # Reference pick on action 4. Sensor lift on action 6,
+                    # two steps later and in the middle of the second chunk.
+                    self.sim.data.body_xpos[self.obj_body_id[self.selected], 2] = .04
+                return self.obs(), 0., self.count >= 14, {}
+
+            def evaluate_conditions(self, conditions):
+                return {c: self.count >= 14 and c.split()[1] == self.selected for c in conditions}
+
+        def infer(request):
+            self.assertEqual(set(request), {"observation/image", "observation/wrist_image",
+                                            "observation/state", "prompt", "guidance_enabled", "guidance_query_key"})
+            requests[-1].append(request)
+            actions = np.zeros((10, 7))
+            actions[:, 6] = 1.
+            actions[:, 0] = float(request["guidance_enabled"])
+            return {"actions": actions}
+
+        client = SimpleNamespace(get_server_metadata=metadata, infer=infer)
+        benchmark = SimpleNamespace(name=suite, n_tasks=15, get_task=lambda i: task if i == 9 else None,
+                                    get_task_init_states=lambda i: np.arange(50)[:, None])
+        ns.update({
+            "__package__": "eval", "benchmark": SimpleNamespace(get_benchmark_dict=lambda: {suite: lambda: benchmark}),
+            "_websocket_client_policy": SimpleNamespace(WebsocketClientPolicy=lambda *_: client),
+            "datetime": SimpleNamespace(now=lambda: SimpleNamespace(strftime=lambda _: "time")),
+            "tqdm": SimpleNamespace(tqdm=lambda x: x), "get_libero_path": lambda _: str(CONDITIONS_DIR),
+            "_load_custom_conditions_db": lambda _: db, "_get_libero_env": lambda *_: (Env(), task.language),
+            "_setup_logging": Mock(), "_save_points_as_ply": Mock(), "_quat2axisangle": lambda _: np.zeros(3),
+            "_get_gripper_contact_body_names": Mock(return_value=set()),
+            "_resolve_instance_root_body_name": lambda e, name: name,
+            "image_tools": SimpleNamespace(convert_to_uint8=lambda im: im, resize_with_pad=lambda im, *_: im),
+            "imageio": SimpleNamespace(mimwrite=Mock()),
+        })
+        args = ns["Args"](task_suite_name=suite, starting_task_id=9, num_tasks=1, init_state_start=20,
+                          num_trials_per_task=2, num_steps_wait=1, guidance_arm="paired", low_load=True)
+        previous = os.getcwd()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
+            try:
+                os.chdir(tmp)
+                with contextlib.redirect_stdout(io.StringIO()), patch("time.sleep") as pause, \
+                        patch.object(online.picks, "_check_linux_host") as check:
+                    ns["eval_libero"](args)
+                self.assertEqual(pause.call_count, 16)
+                self.assertEqual(check.call_count, 18)
+                report = read_json(next(Path("rollouts").rglob("paired_guidance.json")))
+            finally:
+                os.chdir(previous)
+        self.assertEqual(report["wrong_to_correct"], 2)
+        self.assertEqual(report["guided"]["following_success_rate"], 1.)
+        self.assertEqual(report["baseline"]["following_success_rate"], 0.)
+        for i in range(2):
+            g, b = requests[i], requests[i+2]
+            self.assertEqual([q["guidance_query_key"] for q in b], [q["guidance_query_key"] for q in g])
+            self.assertEqual([q["guidance_enabled"] for q in b], [False]*4)
+            self.assertEqual([q["guidance_enabled"] for q in g], [True, True, False, False])
+            self.assertEqual(executed[i], [1.]*7 + [0.]*7)
+            row = report["episodes"]["guided"][i]
+            self.assertEqual((row["reference_step"], row["stop_step"], row["discarded_actions"]), (4, 6, 3))
+            self.assertEqual(row["init_state_id"], 20+i)
+
+
+if __name__ == "__main__":
+    unittest.main()

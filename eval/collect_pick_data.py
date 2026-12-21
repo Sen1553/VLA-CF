@@ -335,15 +335,12 @@ class StablePickDetector:
         }
 
 
-class SimulatorReader:
-    """Read oracle labeling evidence separately from the model's inputs."""
+class PickEvidence:
+    """Read simulator objects for labeling or evaluation only."""
 
-    def __init__(self, env, args, image_tools, quat2axisangle):
+    def __init__(self, env):
         self.env = env
         self.base = env.env
-        self.args = args
-        self.image_tools = image_tools
-        self.quat2axisangle = quat2axisangle
         # Include ALL movable objects, including unexpected objects/destinations.
         self.object_names = sorted(self.base.objects_dict)
         if not self.object_names:
@@ -352,6 +349,25 @@ class SimulatorReader:
         if not callable(getattr(self.base, "_check_grasp", None)):
             raise RuntimeError("Stable pick detection requires robosuite _check_grasp")
         self.gripper = self.env.robots[0].gripper
+
+    def positions(self):
+        return self.env.sim.data.body_xpos[self.body_ids].copy()
+
+    def contacts(self):
+        return np.asarray([
+            self.base._check_grasp(self.gripper, self.base.objects_dict[name])
+            for name in self.object_names
+        ], dtype=bool)
+
+
+class SimulatorReader(PickEvidence):
+    """Read oracle labeling evidence separately from the model's inputs."""
+
+    def __init__(self, env, args, image_tools, quat2axisangle):
+        super().__init__(env)
+        self.args = args
+        self.image_tools = image_tools
+        self.quat2axisangle = quat2axisangle
 
     def read(self, obs):
         def image(key):
@@ -368,15 +384,12 @@ class SimulatorReader:
         if proprio.shape != (8,):
             raise ValueError("Expected main_cf.py's 8D proprio, got {}".format(proprio.shape))
         sim = self.env.sim
-        positions = sim.data.body_xpos[self.body_ids].copy()
+        positions = self.positions()
         # MuJoCo body_xquat is wxyz; observation robot0_eef_quat is xyzw.
         quats = sim.data.body_xquat[self.body_ids].copy()
         if not all(np.isfinite(value).all() for value in (proprio, positions, quats, eef_quat)):
             raise ValueError("Non-finite robot/object observation")
-        grasped = np.asarray([
-            self.base._check_grasp(self.gripper, self.base.objects_dict[name])
-            for name in self.object_names
-        ], dtype=bool)
+        grasped = self.contacts()
         return {
             "image": image("agentview_image"),
             "wrist_image": image("robot0_eye_in_hand_image"),
@@ -533,10 +546,14 @@ def _add_evidence(snapshot, detector, *, initial=False, action=None):
     return reason, picked
 
 
-def _guidance_query_key(group, step):
+def guidance_query_key(split_group_id, repeat_id, step):
     """Same sampling noise across prompts and policies, independent of rollout order."""
-    tag = "{}/{}/{}".format(group.attrs["split_group_id"], int(group.attrs["repeat_id"]), step)
+    tag = "{}/{}/{}".format(split_group_id, int(repeat_id), step)
     return int.from_bytes(hashlib.sha256(tag.encode("utf-8")).digest()[:4], "big")
+
+
+def _guidance_query_key(group, step):
+    return guidance_query_key(group.attrs["split_group_id"], group.attrs["repeat_id"], step)
 
 
 def collect_episode(env, client, initial_state, writer, args, reader_factory, *, paired_noise=False):

@@ -34,21 +34,34 @@ def _action_transform(transform, horizon, dim):
     return offset, scale
 
 
-def _flow_direction(x, velocity, time, *, gradient, offset, scale, strength, max_time):
-    """Bound the L2 norm of the velocity correction in normalized XYZ coordinates."""
+def _check_mode(axes, normalization):
+    if axes not in ("xy", "xyz") or normalization not in ("unit", "capped"):
+        raise ValueError("Expected axes=xy/xyz and normalization=unit/capped")
+
+
+def _flow_direction(x, velocity, time, *, gradient, offset, scale, strength, max_time,
+                    axes="xy", normalization="unit"):
+    """Correct the first five controls in policy coordinates during late flow steps."""
     import jax
     import jax.numpy as jnp
+
+    _check_mode(axes, normalization)
+    width = len(axes)
 
     def guide(_):
         # Rectified flow with t=1 noise. Treat the velocity estimate as constant
         # so the guidance does not backpropagate through the frozen action expert.
         estimate = x[:, :5, :7] - time * jax.lax.stop_gradient(velocity[:, :5, :7])
         raw = estimate * scale[:5] + offset[:5]
-        grad = gradient(raw)[:, :, :3] * scale[:5, :3]
-        # Do not amplify a nearly zero gradient to full strength.
+        # Project and apply the action-transform chain rule before taking one
+        # L2 norm per observation over the active controls and axes together.
+        grad = gradient(raw)[:, :, :width].astype(jnp.float32) * scale[:5, :width]
         norm = jnp.linalg.norm(grad, axis=(1, 2), keepdims=True)
-        correction = strength * grad / jnp.maximum(norm, 1.0)
-        return jnp.zeros_like(x).at[:, :5, :3].set(correction.astype(x.dtype))
+        # Unit mode keeps vanishing gradients at zero. Capped mode preserves
+        # the magnitude of gradients smaller than one for older experiments.
+        divisor = jnp.where(norm <= 1e-8, jnp.inf, norm) if normalization == "unit" else jnp.maximum(norm, 1.0)
+        correction = strength * grad / divisor
+        return jnp.zeros_like(x).at[:, :5, :width].set(correction.astype(x.dtype))
 
     return jax.lax.cond(time <= max_time + 1e-6, guide, lambda _: jnp.zeros_like(x), operand=None)
 
@@ -57,7 +70,8 @@ class GuidedPickPolicy:
     """Share the policy's single instruction-conditioned prefix with the scorer."""
 
     def __init__(self, preferences_dir, checkpoint_dir, checkpoint, *, scene_id=None,
-                 strength=0.1, max_time=0.5, seed=0):
+                 strength=0.1, max_time=0.5, seed=0, axes="xy", normalization="unit"):
+        _check_mode(axes, normalization)
         if (not np.isfinite([strength, max_time]).all() or strength < 0
                 or not 0.1 <= max_time <= 1.0 or seed < 0):
             raise ValueError("Use finite strength >= 0, max_time in [0.1, 1] and seed >= 0")
@@ -106,8 +120,9 @@ class GuidedPickPolicy:
                 def gradient(raw):
                     return scorer.action_gradient(context, valid[None], state, raw)
 
-                return lambda x, v, t: _flow_direction(x, v, t, gradient=gradient, offset=offset, scale=scale,
-                                                        strength=strength, max_time=max_time)
+                return lambda x, v, t: _flow_direction(
+                    x, v, t, gradient=gradient, offset=offset, scale=scale, strength=strength,
+                    max_time=max_time, axes=axes, normalization=normalization)
 
             return module.sample_actions(rng, obs, guidance_factory=prepare)
 
@@ -118,31 +133,49 @@ class GuidedPickPolicy:
                              guidance_rng="per_query_v1",
                              scorer_state_mode=self.scorer.config.state_mode, scorer_sha256=checkpoint_hash,
                              guidance_strength=strength, guidance_max_time=max_time, seed=seed,
-                             guidance="direct_xyz" if strength else "disabled")
+                             guidance_axes=axes, guidance_normalization=normalization,
+                             guidance_stop="client_pick_complete_v1",
+                             guidance="direct_" + axes if strength else "disabled")
 
     def infer(self, request):
+        import jax
+
+        request = dict(request)
+        # The client owns the per-episode pick latch. Never carry a disabled
+        # state across episodes or pass protocol fields to the policy.
+        enabled = request.pop("guidance_enabled", True)
+        if type(enabled) is not bool:
+            raise ValueError("guidance_enabled must be a boolean")
+        prompt = request.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("A nonempty instruction prompt is required")
+        if "guidance_query_key" not in request:
+            return self._infer(request, enabled)
+        key = request.pop("guidance_query_key")
+        if type(key) is not int or not 0 <= key < 2**32:
+            raise ValueError("Invalid per-query sampling key")
+        # Paired experiments must not advance or reseed the ordinary RNG stream.
+        previous = self.policy._rng
+        try:
+            self.policy._rng = jax.random.fold_in(self.seed_key, np.uint32(key))
+            return self._infer(request, enabled)
+        finally:
+            self.policy._rng = previous
+
+    def _infer(self, request, enabled):
+        if not enabled or self.strength == 0:
+            return self.policy.infer(request)
         import jax
         import jax.numpy as jnp
         from openpi.models.model import Observation
 
-        request = dict(request)
-        # A paired experiment may supply a noise key. Ordinary policy clients
-        # only need the current observation and instruction.
-        if "guidance_query_key" in request:
-            key = request.pop("guidance_query_key")
-            if type(key) is not int or not 0 <= key < 2**32:
-                raise ValueError("Invalid per-query sampling key")
-            self.policy._rng = jax.random.fold_in(self.seed_key, np.uint32(key))
-        prompt = request.get("prompt")
-        if not isinstance(prompt, str) or not prompt.strip():
-            raise ValueError("A nonempty instruction prompt is required")
-        if self.strength == 0:
-            return self.policy.infer(request)
         inputs = {name: request["observation/" + name] for name in ("image", "wrist_image", "state")}
-        transformed = self.policy._input_transform(prepare_request(dict(inputs, prompt=prompt)))
+        transformed = self.policy._input_transform(prepare_request(dict(inputs, prompt=request["prompt"])))
         obs = Observation.from_dict(jax.tree.map(lambda x: jnp.asarray(x)[None], transformed))
         self.policy._rng, rng = jax.random.split(self.policy._rng)
-        actions = self.sample(rng, obs, np.asarray(inputs["state"], np.float32)[None])
+        state = (np.zeros((1, 8), dtype=np.float32) if self.scorer.config.state_mode == "none"
+                 else np.asarray(inputs["state"], np.float32)[None])
+        actions = self.sample(rng, obs, state)
         output = self.policy._output_transform({"actions": np.asarray(actions[0]), "state": transformed["state"]})
         if not np.isfinite(output["actions"]).all():
             raise ValueError("Nonfinite guided actions")
@@ -159,7 +192,10 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8001)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--strength", type=float, required=True, help="0 runs the original pi0.5 sampler")
-    parser.add_argument("--max-time", type=float, default=0.5)
+    parser.add_argument("--max-time", type=float, default=0.5, help="Guide at t <= this threshold (default: last 5/10)")
+    parser.add_argument("--axes", choices=("xy", "xyz"), default="xy")
+    parser.add_argument("--normalization", choices=("unit", "capped"), default="unit",
+                        help="Normalize the projected policy gradient to unit length, or cap its norm at 1")
     args = vars(parser.parse_args(argv))
     host, port = args.pop("host"), args.pop("port")
     policy = GuidedPickPolicy(**args)
