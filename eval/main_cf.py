@@ -51,6 +51,8 @@ class Args:
     # auto keeps ordinary servers unchanged. paired compares baseline and
     # guided serially on the same initial states with one guided server.
     guidance_arm: str = "auto"
+    # Replan immediately after the first positive gripper command or a stable lift.
+    guidance_stop: Literal["pick_complete", "first_close"] = "pick_complete"
     # Pause between queries, check Linux memory/taint and use a single encoder thread.
     low_load: bool = False
     # Validate server-side masking; observations and prompts are not changed here.
@@ -269,12 +271,14 @@ def eval_libero(args: Args) -> Optional[Dict]:
     )
     online_arm = None
     online_records = []
-    if args.guidance_arm != "auto" or (isinstance(server_metadata, dict) and server_metadata.get("guidance_stop")):
+    if (args.guidance_arm != "auto" or args.guidance_stop != "pick_complete"
+            or (isinstance(server_metadata, dict) and server_metadata.get("guidance_stop"))):
         if __package__:
             from . import online_pick_guidance as online
         else:
             import online_pick_guidance as online
         online_arm = online.check_server(args, server_metadata, outcome_metrics_enabled)
+        online_settings = online.effective_settings(server_metadata, args.guidance_stop)
     task_metadata = {}
     if outcome_metrics_enabled:
         task_metadata = _task_metrics.load_task_metadata(
@@ -316,6 +320,7 @@ def eval_libero(args: Args) -> Optional[Dict]:
             {
                 "args": dataclasses.asdict(args),
                 "server_metadata": server_metadata,
+                **({"online_settings": online_settings} if online_arm else {}),
                 "model_name": model_name,
                 "policy_mode": policy_mode,
                 "input_modality": input_modality,
@@ -326,6 +331,9 @@ def eval_libero(args: Args) -> Optional[Dict]:
             default=_json_metadata_default,
         )
     logging.info("Rollout output directory: %s", save_path)
+    if online_arm:
+        logging.info("Online arm=%s strength=%s stop=%s", online_arm, online_settings["guidance_strength"],
+                     online_settings["guidance_stop"])
     logging.info("Server policy mode: %s", policy_mode if policy_mode is not None else "unknown")
     logging.info("Server input modality: %s", input_modality if input_modality is not None else "unknown")
     if outcome_metrics_enabled:
@@ -457,7 +465,7 @@ def eval_libero(args: Args) -> Optional[Dict]:
             experiment = None
             if online_arm:
                 experiment = online.OnlineEpisode(online_arm, task_spec, initial_states[episode_idx],
-                                                  server_metadata.get("scene_id"))
+                                                  server_metadata.get("scene_id"), guidance_stop=args.guidance_stop)
             try:
                 if experiment:
                     env.seed(args.seed)
@@ -811,8 +819,7 @@ def eval_libero(args: Args) -> Optional[Dict]:
         logging.info(f"Total success rate: {float(total_successes) / float(total_episodes)}")
         logging.info(f"Total episodes: {total_episodes}")
     if online_arm:
-        settings = {key: server_metadata[key] for key in online.SERVER_SETTINGS}
-        return dict(directory=save_path, settings=settings, episodes=online_records)
+        return dict(directory=save_path, settings=online_settings, episodes=online_records)
 
 
 def _get_libero_env(task, resolution, seed):

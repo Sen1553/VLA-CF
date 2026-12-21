@@ -25,6 +25,14 @@ def metadata():
 
 
 class PickStopTest(unittest.TestCase):
+    def test_first_close_is_immediate_and_latched_even_without_lift(self):
+        gate = online.PickStop(.1, mode="first_close")
+        for i, command in enumerate([-1., 0., .01, -1., 1.]):
+            self.assertEqual(gate.update(i, [.04, -.04], command, .1), i == 2)
+        self.assertEqual(gate.stop_step, 2)
+        with self.assertRaises(ValueError):
+            online.PickStop(.1, mode="unknown")
+
     def test_stable_lift_latched_until_episode_reset(self):
         gate = online.PickStop(0.1)
         for i in range(5):
@@ -57,7 +65,7 @@ class PickStopTest(unittest.TestCase):
 
 class OutputTagsTest(unittest.TestCase):
     def test_settings_and_arms_have_unambiguous_tags(self):
-        args = SimpleNamespace(seed=7, replan_steps=5)
+        args = SimpleNamespace(seed=7, replan_steps=5, guidance_stop="pick_complete")
         small, _ = online.output_tags(args, dict(metadata(), guidance_strength=.5), "guided")
         server = dict(metadata(), guidance_strength=5.0)
         group, guided = online.output_tags(args, server, "guided")
@@ -75,6 +83,12 @@ class OutputTagsTest(unittest.TestCase):
 
 class PairedRolloutTest(unittest.TestCase):
     def test_paired_real_evaluator_drops_tail_on_sensor_event_and_continues_to_place(self):
+        self._check_rollout("pick_complete", "pick", 6)
+
+    def test_first_close_replans_both_arms_before_reference_pick_and_continues_to_place(self):
+        self._check_rollout("first_close", "close", 2)
+
+    def _check_rollout(self, mode, tag, stop):
         ns = load_evaluator_definitions()
         suite = "libero_cf_spatial"
         db = read_json(CONDITIONS_DIR / (suite + ".json"))
@@ -137,6 +151,8 @@ class PairedRolloutTest(unittest.TestCase):
             requests[-1].append(request)
             actions = np.zeros((10, 7))
             actions[:, 6] = 1.
+            if mode == "first_close" and len(requests[-1]) == 1:
+                actions[:2, 6] = -1.
             actions[:, 0] = float(request["guidance_enabled"])
             return {"actions": actions}
 
@@ -156,7 +172,8 @@ class PairedRolloutTest(unittest.TestCase):
             "imageio": SimpleNamespace(mimwrite=Mock()),
         })
         args = ns["Args"](task_suite_name=suite, starting_task_id=9, num_tasks=1, init_state_start=20,
-                          num_trials_per_task=2, num_steps_wait=1, guidance_arm="paired", low_load=True)
+                          num_trials_per_task=2, num_steps_wait=1, guidance_arm="paired",
+                          guidance_stop=mode, low_load=True)
         previous = os.getcwd()
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
             try:
@@ -166,14 +183,19 @@ class PairedRolloutTest(unittest.TestCase):
                     ns["eval_libero"](args)
                 self.assertEqual(pause.call_count, 16)
                 self.assertEqual(check.call_count, 18)
-                group = Path("rollouts/pi05/xy_unit_s5_t0.5_n10_k5_seed7_pick")
+                group = Path("rollouts/pi05/xy_unit_s5_t0.5_n10_k5_seed7_" + tag)
                 report = read_json(group / "spatial10-guided-i020-021-time" / "paired_guidance.json")
                 rows, excluded, settings = load_pairs([group])
                 self.assertEqual((len(rows), excluded, settings["guidance_strength"]), (2, 0, 5.))
+                self.assertEqual(settings["guidance_stop"], "client_" + mode + "_v1")
+                for path in group.glob("*/run_config.json"):
+                    config = read_json(path)
+                    self.assertEqual(config["online_settings"], settings)
+                    self.assertEqual(config["server_metadata"]["guidance_stop"], "client_pick_complete_v1")
                 stems = {p.stem for p in group.glob("*/trajectories/*.json")}
                 self.assertEqual(len(stems), 4)
-                self.assertIn("rollout_spatial10_guided_xy_unit_s5_t0.5_n10_k5_seed7_pick_020_following_only", stems)
-                self.assertIn("rollout_spatial10_baseline_xy_unit_s0_vs5_t0.5_n10_k5_seed7_pick_020_deviation_only", stems)
+                self.assertIn(f"rollout_spatial10_guided_xy_unit_s5_t0.5_n10_k5_seed7_{tag}_020_following_only", stems)
+                self.assertIn(f"rollout_spatial10_baseline_xy_unit_s0_vs5_t0.5_n10_k5_seed7_{tag}_020_deviation_only", stems)
                 for writer, index in ((ns["imageio"].mimwrite, 0), (ns["_save_points_as_ply"], 1)):
                     self.assertEqual({call.args[index].stem for call in writer.call_args_list}, stems)
             finally:
@@ -185,10 +207,12 @@ class PairedRolloutTest(unittest.TestCase):
             g, b = requests[i], requests[i+2]
             self.assertEqual([q["guidance_query_key"] for q in b], [q["guidance_query_key"] for q in g])
             self.assertEqual([q["guidance_enabled"] for q in b], [False]*4)
-            self.assertEqual([q["guidance_enabled"] for q in g], [True, True, False, False])
-            self.assertEqual(executed[i], [1.]*7 + [0.]*7)
+            self.assertEqual([q["guidance_enabled"] for q in g], [True, stop == 6, False, False])
+            self.assertEqual(executed[i], [1.]*(stop+1) + [0.]*(13-stop))
             row = report["episodes"]["guided"][i]
-            self.assertEqual((row["reference_step"], row["stop_step"], row["discarded_actions"]), (4, 6, 3))
+            self.assertEqual((row["reference_step"], row["stop_step"], row["discarded_actions"]),
+                             (4, stop, 4 - stop % 5))
+            self.assertEqual(report["episodes"]["baseline"][i]["stop_step"], stop)
             self.assertEqual(row["init_state_id"], 20+i)
 
 

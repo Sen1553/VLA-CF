@@ -26,7 +26,7 @@ def trajectories(directory):
         key = (log["task_id"], log["init_state_id"])
         if key in result:
             raise ValueError("Duplicate episode in " + str(directory))
-        result[key] = (log, traj["sent_prompt"], traj["steps"][:5])
+        result[key] = (log, traj["sent_prompt"], traj["steps"])
     return result
 
 
@@ -39,13 +39,40 @@ def first_xy_difference(b, g):
             or bq["guidance_query_key"] != gq["guidance_query_key"]
             or bq["guidance_enabled"] or not gq["guidance_enabled"]):
         raise ValueError("First query prompt, noise key or guidance flags do not match the paired protocol")
-    if len(b_steps) != 5 or len(g_steps) != 5:
+    if len(b_steps) < 5 or len(g_steps) < 5:
         return None
     value = math.sqrt(sum((s["action"][k] - t["action"][k]) ** 2
-                          for s, t in zip(b_steps, g_steps) for k in (0, 1)))
+                          for s, t in zip(b_steps[:5], g_steps[:5]) for k in (0, 1)))
     if not math.isfinite(value):
         raise ValueError("Nonfinite first action chunk")
     return value
+
+
+def check_first_close(log, steps):
+    """Check the executed trigger, queue flush and latch independently of pick success."""
+    stop = next((i for i, step in enumerate(steps) if step["action"][6] > 0), None)
+    if log["stop_step"] != stop:
+        raise ValueError("Stop step does not match first executed close")
+    queries = log["queries"]
+    if stop is not None and stop + 1 < len(steps) and not any(q["step"] == stop + 1 for q in queries):
+        raise ValueError("Expected immediate replan after first close")
+    for q in queries:
+        enabled = log["arm"] == "guided" and (stop is None or q["step"] <= stop)
+        if q["guidance_enabled"] != enabled:
+            raise ValueError("Unexpected guidance flag for first-close protocol")
+
+
+def closing_dy_mm(steps):
+    """World Y displacement over the first ten consecutive positive gripper commands."""
+    run = 0
+    for i, step in enumerate(steps):
+        run = run + 1 if step["action"][6] > 0 else 0
+        if run == 10:
+            # Only post-action measurements are logged. No pre-step pose for step zero.
+            if i < 10:
+                return None
+            return 1000 * (step["eef_pos"][1] - steps[i - 10]["eef_pos"][1])
+    return None
 
 
 def load_pairs(inputs):
@@ -87,11 +114,15 @@ def load_pairs(inputs):
                 traj = by_arm[arm].get(key)
                 if not traj or any(traj[0].get(k) != v for k, v in record.items()):
                     raise ValueError("Missing or inconsistent trajectory for {} {} in {}".format(arm, key, path))
+                if settings.get("guidance_stop") == "client_first_close_v1":
+                    check_first_close(traj[0], traj[2])
                 pair.append(traj)
             rows.append(dict(suite=suite, task_id=key[0], init_state_id=key[1],
                              target=b["requested_object"], baseline=b["first_pick"], guided=g["first_pick"],
                              baseline_object=b["picked_object"], guided_object=g["picked_object"],
                              baseline_success=b["following_success"], guided_success=g["following_success"],
+                             baseline_close10_dy_mm=closing_dy_mm(pair[0][2]),
+                             guided_close10_dy_mm=closing_dy_mm(pair[1][2]),
                              first5_xy_l2=first_xy_difference(*pair), report=str(path)))
         if n != data["valid_pairs"]:
             raise ValueError("Incorrect valid pair count in " + str(path))
@@ -138,6 +169,12 @@ def main():
             *s["no_pick"], s["xy_changed"], s["xy_count"], xy))
     print("Task-mean first pick delta: {:+.2f} pp".format(mean(summarize(v)["delta_pp"] for v in groups.values())))
     print("XY_changed: first 5 executed XY commands differ by L2 > 1e-6. XY_median is in raw command units.")
+    closing = [(r["baseline_close10_dy_mm"], r["guided_close10_dy_mm"]) for r in rows
+               if r["baseline_close10_dy_mm"] is not None and r["guided_close10_dy_mm"] is not None]
+    if closing:
+        b, g = zip(*closing)
+        print("First 10 consecutive close commands | paired={}/{} | median world dY (mm): {:+.2f} -> {:+.2f}"
+              .format(len(closing), len(rows), median(b), median(g)))
     if args.csv:
         with args.csv.open("x", encoding="utf-8-sig", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(rows[0]))

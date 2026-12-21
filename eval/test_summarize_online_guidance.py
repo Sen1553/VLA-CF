@@ -5,7 +5,32 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from eval.summarize_online_guidance import load_pairs, summarize
+from eval.summarize_online_guidance import check_first_close, closing_dy_mm, load_pairs, summarize
+
+
+class ClosingTest(unittest.TestCase):
+    def test_close_motion_skips_short_attempts_and_uses_pose_before_command(self):
+        steps = [dict(action=[0.] * 6 + [cmd], eef_pos=[0., i*.003, 0.])
+                 for i, cmd in enumerate([-1, 1, 1, 0] + [1]*10)]
+        self.assertAlmostEqual(closing_dy_mm(steps), 30.)
+        self.assertIsNone(closing_dy_mm(steps[:-1]))
+        self.assertIsNone(closing_dy_mm(steps[-10:]))
+
+    def test_stop_verification_covers_no_close_final_step_and_stale_actions(self):
+        steps = [dict(action=[0.] * 6 + [cmd]) for cmd in [-1, 1, -1]]
+        log = dict(arm="guided", stop_step=None, queries=[dict(step=0, guidance_enabled=True)])
+        check_first_close(log, steps[:1])
+        with self.assertRaisesRegex(ValueError, "Stop step"):
+            check_first_close(log, steps)
+        log["stop_step"] = 1
+        check_first_close(log, steps[:2])
+        with self.assertRaisesRegex(ValueError, "replan"):
+            check_first_close(log, steps)
+        log["queries"].append(dict(step=2, guidance_enabled=True))
+        with self.assertRaisesRegex(ValueError, "flag"):
+            check_first_close(log, steps)
+        log["queries"][-1]["guidance_enabled"] = False
+        check_first_close(log, steps)
 
 
 class SummaryTest(unittest.TestCase):

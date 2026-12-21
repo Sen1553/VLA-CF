@@ -1,4 +1,4 @@
-"""Full-episode LIBERO evaluation with a latched, proprioception-only stop."""
+"""Full-episode LIBERO evaluation with a latched, client-side guidance stop."""
 
 from collections import deque
 import dataclasses
@@ -14,14 +14,16 @@ else:
     import collect_pick_data as picks
 
 
+STOP_TAGS = {"pick_complete": "pick", "first_close": "close"}
+
+
 class PickStop:
-    """Use only Panda finger positions, the last command and EEF height.
+    """Latch after the first executed close command or a stable lift (metres)."""
 
-    All distances are metres. The first stable lift ends guidance for this
-    episode, including transport, release and any subsequent recovery.
-    """
-
-    def __init__(self, initial_z):
+    def __init__(self, initial_z, mode="pick_complete"):
+        if mode not in STOP_TAGS:
+            raise ValueError("Unknown guidance stop mode: " + str(mode))
+        self.mode = mode
         self.previous_z = float(initial_z)
         self.floor = None
         self.recent = deque(maxlen=5)
@@ -30,6 +32,13 @@ class PickStop:
     def update(self, step, gripper_qpos, command, eef_z):
         """Return True only on the transition, after executing action step."""
         if self.stop_step is not None:
+            return False
+        if self.mode == "first_close":
+            if not np.isfinite(command):
+                raise ValueError("Expected a finite gripper command")
+            if command > 0:
+                self.stop_step = step
+                return True
             return False
         fingers = np.asarray(gripper_qpos, dtype=float)
         if fingers.shape != (2,) or not np.isfinite([*fingers, command, eef_z, self.previous_z]).all():
@@ -87,6 +96,15 @@ SERVER_SETTINGS = (
 )
 
 
+def effective_settings(server, guidance_stop):
+    """Keep the wire handshake intact. The client decides when to disable guidance."""
+    settings = {key: server[key] for key in SERVER_SETTINGS}
+    if guidance_stop not in STOP_TAGS:
+        raise ValueError("Unknown guidance stop mode: " + str(guidance_stop))
+    settings["guidance_stop"] = "client_" + guidance_stop + "_v1"
+    return settings
+
+
 def check_server(args, server, outcome_metrics_enabled):
     if not outcome_metrics_enabled or args.replan_steps != 5:
         raise ValueError("Online pick evaluation needs CF Object/Spatial/OOD, custom conditions and 5-step replanning")
@@ -125,8 +143,9 @@ def output_tags(args, server, arm):
     if args.seed != policy_seed:
         seed += f"_env{args.seed}"
     prefix = f'{server["guidance_axes"]}_{server["guidance_normalization"]}'
+    stop_tag = STOP_TAGS[args.guidance_stop]
     suffix = (f't{number(server["guidance_max_time"])}_n{int(server["sampling_num_steps"])}'
-              f'_k{args.replan_steps}_{seed}_pick')
+              f'_k{args.replan_steps}_{seed}_{stop_tag}')
     group = f"{prefix}_s{strength}_{suffix}"
     # The baseline uses the unmodified sampler even when its server has a
     # positive strength. Keep the comparison value for exported media.
@@ -137,7 +156,7 @@ def output_tags(args, server, arm):
 
 
 class OnlineEpisode:
-    def __init__(self, arm, spec, initial_state, scene_restriction=None):
+    def __init__(self, arm, spec, initial_state, scene_restriction=None, *, guidance_stop="pick_complete"):
         source = spec["original_training"]
         scene = source["suite"] + "/" + source["task"]
         if scene_restriction not in (None, scene):
@@ -145,13 +164,14 @@ class OnlineEpisode:
         digest = hashlib.sha256(np.asarray(initial_state, dtype="<f8").tobytes()).hexdigest()
         self.group = scene + "/" + digest
         self.arm = arm
+        self.guidance_stop = guidance_stop
         self.target = spec["following_condition"].split()[1]
         self.queries = []
         self.stop = self.metric = None
         self.discarded = 0
 
     def begin(self, env, obs):
-        self.stop = PickStop(obs["robot0_eef_pos"][2])
+        self.stop = PickStop(obs["robot0_eef_pos"][2], self.guidance_stop)
         self.metric = FirstPickMetric(env, self.target)
 
     def request(self, step):
@@ -165,8 +185,8 @@ class OnlineEpisode:
 
     def after_action(self, step, obs, command, action_plan):
         if self.stop.update(step, obs["robot0_gripper_qpos"], command, obs["robot0_eef_pos"][2]):
-            # Apply the same replanning rule in both arms. Never execute the
-            # guided tail of a queued chunk after the first detected lift.
+            # Replan on the very next step in both arms. This drops even a
+            # partial guided chunk, without changing the first-pick metric.
             self.discarded = len(action_plan)
             action_plan.clear()
         self.metric.observe(step, obs, command)
@@ -177,6 +197,7 @@ class OnlineEpisode:
         picked = self.metric.step if self.metric else None
         return dict(
             arm=self.arm, task_id=task, init_state_id=init, split_group_id=self.group,
+            guidance_stop=self.guidance_stop,
             status=metrics["status"], requested_object=self.target,
             first_pick=self.metric.outcome if valid else None,
             picked_object=self.metric.picked if self.metric else None,

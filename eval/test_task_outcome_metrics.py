@@ -378,7 +378,7 @@ def load_evaluator_definitions():
         if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names
     ]
     namespace = {
-        "dataclasses": dataclasses, "logging": Mock(), "Dict": Dict, "Optional": Optional,
+        "dataclasses": dataclasses, "logging": Mock(), "Dict": Dict, "Optional": Optional, "Literal": Literal,
         "InputModality": Literal["language", "vision", "vision_language"],
         "PolicyMode": Literal["normal", "cag_tf", "cag_va"],
         "pathlib": pathlib, "json": json, "os": os, "collections": collections, "np": np,
