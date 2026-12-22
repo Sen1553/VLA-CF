@@ -118,8 +118,8 @@ def _check_index(rows, preferences_dir):
     return index, provenance
 
 
-def _source(group, window, row):
-    """Read committed evidence once for all branches of this query."""
+def _recording(group, window, row):
+    """Read a verified five-step recording before constructing replay branches."""
     start = window["window_start"]
     end = start + 5
     query = window["policy_query_id"]
@@ -143,7 +143,13 @@ def _source(group, window, row):
             or any(not np.isfinite(x).all() for x in (init, prefix, states, eef, objects))):
         raise ValueError("Incomplete or nonfinite replay evidence")
     return dict(init=init, names=names, objects=objects, goals=objects[ids], states=states, eef=eef,
-                prefix=prefix, branches=_commands(row, recorded))
+                prefix=prefix), recorded
+
+
+def _source(group, window, row):
+    data, recorded = _recording(group, window, row)
+    data["branches"] = _commands(row, recorded)
+    return data
 
 
 def _make_env(group, config):
