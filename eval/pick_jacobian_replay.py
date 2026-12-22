@@ -20,7 +20,8 @@ from pick_scorer.data import PairIndex
 
 SUITES = ("object", "ood", "spatial")
 SPLITS = ("train", "validation")
-VERSION = "pick_jacobian_v1"
+VERSION = "pick_jacobian_v2"
+PANDA_MOUNTS = {"OnTheGroundPanda", "MountedPanda"}
 HORIZON = 5
 
 
@@ -43,7 +44,7 @@ def _load(path):
 
 def load_plan(work_dir):
     plan = _load(work_dir / "plan.json")
-    if plan["schema"] != VERSION:
+    if plan["schema"] not in ("pick_jacobian_v1", VERSION):
         raise ValueError("Unsupported calibration plan")
     return plan
 
@@ -112,6 +113,25 @@ def _controller(group):
                 config=json.loads(group.attrs["controller_config_json"]))
 
 
+def _check_controller(expected, actual, mode, wid):
+    """Only the two LIBERO Panda mounting variants may differ across tasks."""
+    left, right = expected["config"], actual["config"]
+    diff = []
+    if expected["control_freq"] != actual["control_freq"]:
+        diff.append("control_freq: {} -> {}".format(expected["control_freq"], actual["control_freq"]))
+    for key in sorted(left.keys() | right.keys()):
+        if key in left and key in right and left[key] == right[key]:
+            continue
+        if (key == "robot_name" and mode == "panda-mounts"
+                and left.get("type") == right.get("type") == "OSC_POSE"
+                and left.get(key) in PANDA_MOUNTS and right.get(key) in PANDA_MOUNTS):
+            continue
+        diff.append("config.{}: {!r} -> {!r}".format(key, left.get(key, "<missing>"),
+                                                       right.get(key, "<missing>")))
+    if diff:
+        raise ValueError("Incompatible controller or frequency: {} ({})".format(wid, "; ".join(diff)))
+
+
 def _probe(actions, settings, wid):
     """Draw isotropic directions. Reject saturation instead of clipping one side."""
     dim = len(settings["axes"])
@@ -164,7 +184,8 @@ def _available(index, candidates, settings, verified, rejected):
 
 
 def make_plan(preferences_dir, work_dir, *, suites, train_per_suite, validation_per_suite,
-              axes, directions, step_norm, xyz_limit, seed, phase, atol, run_json=None):
+              axes, directions, step_norm, xyz_limit, seed, phase, atol, run_json=None,
+              controller_compatibility="panda-mounts"):
     if (work_dir / "plan.json").exists() or (work_dir / "cases").exists():
         raise FileExistsError("Use a fresh --work-dir for a new plan, or resume with replay")
     if (min(directions, train_per_suite, validation_per_suite) <= 0
@@ -177,9 +198,11 @@ def make_plan(preferences_dir, work_dir, *, suites, train_per_suite, validation_
         raise ValueError("Different preference indices from --run-json")
     settings = dict(suites=suites, axes=axes, directions=directions, step_norm=step_norm,
                     xyz_limit=xyz_limit, seed=seed, phase=phase, atol=atol,
-                    train_per_suite=train_per_suite, validation_per_suite=validation_per_suite)
+                    train_per_suite=train_per_suite, validation_per_suite=validation_per_suite,
+                    controller_compatibility=controller_compatibility)
+    controllers = {}
     plan = dict(schema=VERSION, preferences_dir=str(preferences_dir), preferences_fingerprint=fingerprint,
-                settings=settings, windows=[], selection={}, controller=None)
+                settings=settings, windows=[], selection={}, controllers_by_task=controllers)
     verified = set()
     for split, count in zip(SPLITS, (train_per_suite, validation_per_suite)):
         index = PairIndex(preferences_dir, split)
@@ -203,10 +226,17 @@ def make_plan(preferences_dir, work_dir, *, suites, train_per_suite, validation_
                     group = handle["data/" + row["trajectory_id"]]
                     player._recording(group, index.windows[row["window_id"]], row)
                     controller = _controller(group)
-                    if plan["controller"] is None:
-                        plan["controller"] = controller
-                    if controller != plan["controller"]:
-                        raise ValueError("Incompatible controller or frequency: " + row["window_id"])
+                    task = row["task"]
+                    if task not in controllers:
+                        if controllers:
+                            reference = next(iter(controllers.values()))
+                            _check_controller(reference, controller, controller_compatibility, row["window_id"])
+                        controllers[task] = controller
+                        print("Controller: {} {} {} {} Hz".format(
+                            task, controller["config"].get("robot_name"), controller["config"].get("type"),
+                            controller["control_freq"]), flush=True)
+                    else:
+                        _check_controller(controllers[task], controller, "strict", row["window_id"])
                 row["number"] = len(plan["windows"])
                 plan["windows"].append(row)
     train_count = sum(r["split"] == "train" for r in plan["windows"])
@@ -275,8 +305,12 @@ def replay(work_dir, *, split, suite=None, limit=0, validate_only=False, retry_s
             window = index.windows[wid]
             with h5py.File(index.source_paths[sid], "r") as handle:
                 group = handle["data/" + row["trajectory_id"]]
-                if _controller(group) != plan["controller"] or group.attrs["task_key"] != row["task"]:
-                    raise ValueError("Controller/task mismatch: " + wid)
+                if group.attrs["task_key"] != row["task"]:
+                    raise ValueError("Task mismatch: " + wid)
+                # v1 stored a single exact configuration. Never relax replay checks.
+                expected = (plan["controller"] if plan["schema"] == "pick_jacobian_v1"
+                            else plan["controllers_by_task"][row["task"]])
+                _check_controller(expected, _controller(group), "strict", wid)
                 data, actions = player._recording(group, window, row)
                 delta = _probe(actions, settings, wid)
                 if delta is None:

@@ -54,6 +54,8 @@ class JacobianReplayTest(unittest.TestCase):
     def source(self, suite):
         source = self.root / (suite + ".hdf5")
         write_source(source)
+        robot = "OnTheGroundPanda" if suite == "object" else "MountedPanda"
+        controller = dict(type="OSC_POSE", robot_name=robot, kp=150, policy_freq=20)
         with h5py.File(source, "r+") as handle:
             handle.attrs["config_json"] = json.dumps(dict(
                 task_suite_name="libero_cf_" + suite, num_steps_wait=2, max_steps=30, render_size=16))
@@ -65,12 +67,13 @@ class JacobianReplayTest(unittest.TestCase):
                 group.create_dataset("states", data=np.arange(16)[:, None])
                 group.attrs.update(task_key="libero_cf_" + suite + "/01-fixture.bddl", env_seed=12,
                                    scene_id=suite, split_group_id=suite + "/init_" + str(episode // 2),
-                                   control_freq=20, controller_config_json="{}",
+                                   control_freq=20, controller_config_json=json.dumps(controller),
                                    init_state_sha256=hashlib.sha256(init.tobytes()).hexdigest())
         return source
 
     def factory(self, group, config):
         env = ProbeEnv(group, config)
+        env.robots[0].controller_config = json.loads(group.attrs["controller_config_json"])
         env.records, env.restored, env.width = self.records, self.restored, self.width
         if self.force_mismatch:
             env.offset = (1, 0)
@@ -136,6 +139,8 @@ class JacobianReplayTest(unittest.TestCase):
     def test_suite_filter_and_retry_of_skipped_window(self):
         self.plan(suites=("object", "ood", "spatial"))
         plan = json.loads((self.work / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual({c["config"]["robot_name"] for c in plan["controllers_by_task"].values()},
+                         {"MountedPanda", "OnTheGroundPanda"})
         self.assertEqual(len({r["window_id"] for r in plan["windows"]}), 45)
         options = ("--split", "train", "--suite", "spatial", "--limit", "1")
         self.force_mismatch = True
@@ -165,6 +170,43 @@ class JacobianReplayTest(unittest.TestCase):
             stream.write(b"changed")
         with self.assertRaisesRegex(ValueError, "changed"):
             self.cli("validate")
+
+    def test_strict_mode_reports_mount_difference(self):
+        with self.assertRaisesRegex(ValueError, "config.robot_name.*OnTheGroundPanda.*MountedPanda"):
+            self.plan("--controller-compatibility", "strict", suites=("object", "ood"))
+        self.assertFalse((self.work / "plan.json").exists())
+
+    def test_mount_exception_does_not_hide_controller_changes(self):
+        from eval.pick_jacobian_replay import _check_controller
+
+        config = dict(type="OSC_POSE", robot_name="OnTheGroundPanda", kp=150, output_max=[.05] * 3)
+        expected = dict(control_freq=20, config=config)
+        other = dict(config, robot_name="MountedPanda")
+        for field, value in (("kp", 100), ("output_max", [.1] * 3), ("robot_name", "Other"),
+                             ("type", "OSC_POSITION"), ("extra", None)):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "config." + field):
+                _check_controller(expected, dict(control_freq=20, config={**other, field: value}),
+                                  "panda-mounts", "wid")
+        with self.assertRaisesRegex(ValueError, "control_freq: 20 -> 10"):
+            _check_controller(expected, dict(control_freq=10, config=other), "panda-mounts", "wid")
+
+    def test_exact_replay_and_legacy_plan(self):
+        from eval.pick_jacobian_replay import _save, load_plan
+
+        self.plan()
+        plan = load_plan(self.work)
+        controller = next(iter(plan["controllers_by_task"].values()))
+        controller["config"]["robot_name"] = "MountedPanda"
+        _save(self.work / "plan.json", plan)
+        with self.assertRaisesRegex(ValueError, "config.robot_name"):
+            self.cli("replay", "--split", "train", "--validate-only")
+        controller["config"]["robot_name"] = "OnTheGroundPanda"
+        plan["schema"] = "pick_jacobian_v1"
+        plan["controller"] = controller
+        del plan["controllers_by_task"], plan["settings"]["controller_compatibility"]
+        _save(self.work / "plan.json", plan)
+        self.cli("replay", "--split", "train")
+        self.check_fit()
 
     def test_boundaries_and_draw_reproducibility(self):
         from eval.pick_jacobian_replay import _probe

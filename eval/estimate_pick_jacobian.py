@@ -93,6 +93,10 @@ def main(argv=None, *, env_factory=probes.player._make_env):
             sub.add_argument("--run-json", type=Path, help="Optionally require the index fingerprint of this run")
             sub.add_argument("--suites", nargs="+", choices=probes.SUITES, default=list(probes.SUITES),
                              help="Suites included in the shared fit and validation")
+            sub.add_argument("--controller-compatibility", choices=("panda-mounts", "strict"),
+                             default="panda-mounts",
+                             help="Allow only the two LIBERO Panda mount names to differ across OSC_POSE tasks, "
+                                  "or require identical configurations. Replay is always strict.")
             sub.add_argument("--train-per-suite", type=int, default=40, help="Maximum unique training windows per suite")
             sub.add_argument("--validation-per-suite", type=int, default=10,
                              help="Maximum unique validation windows per suite")

@@ -4,14 +4,12 @@
 
 ## 1. 同步代码
 
-从 Ubuntu 的仓库根目录执行。已经同步新版代码时跳过解压。若使用增量包，先把 `pick_jacobian_v1.zip` 放到 Ubuntu 家目录。以下命令会备份本机已有的回放脚本，增量包中其余文件均为本次新增。
+从 Ubuntu 的仓库根目录执行。先确认 Windows 上已提交并推送更新。旧版 `pick_jacobian_v1.zip` 不包含跨安装方式的兼容修复，更新后不要再解压覆盖。
 
 ```bash
 cd ~/data/new_python_project/CRL_Project/VLA-CF
-BACKUP="$PWD/outputs/archives/pre_jacobian_$(date +%Y%m%d_%H%M%S)"
-mkdir -p "$BACKUP"
-cp -p eval/replay_pick_guidance.py "$BACKUP/"
-unzip -o "$HOME/pick_jacobian_v1.zip"
+git pull --ff-only origin main
+grep -n -- '--controller-compatibility' eval/estimate_pick_jacobian.py
 ```
 
 Windows 本地存档标签为 `pick-before-jacobian-218cc53`。在拥有该提交的仓库，可通过 `git worktree add --detach ../VLA-CF-before-jacobian 218cc53` 将旧代码检出至新目录，保留当前目录。标签和源码压缩包只覆盖 Git 跟踪的内容。
@@ -39,6 +37,7 @@ ls -lh "$LAB" "$PREF/manifest.json" "$RUN/full/run.json"
 "${CAL[@]}" plan --work-dir "$J" \
   --preferences-dir "$PREF" --run-json "$RUN/full/run.json" \
   --suites object ood spatial --train-per-suite 40 --validation-per-suite 10 \
+  --controller-compatibility panda-mounts \
   --axes xy --phase approach --directions 1 --step-norm 0.05 \
   --xyz-limit 1.0 --seed 7 --atol 1e-5
 ```
@@ -51,6 +50,9 @@ ls -lh "$LAB" "$PREF/manifest.json" "$RUN/full/run.json"
 - `--axes xy` 仅扰动和观测 XY，`xyz` 则包含 Z。姿态和夹爪始终保留原值。五步窗口与现有采集协议一致。
 - `--directions` 是每窗独立随机方向数 K。正负分支使用相反扰动。每个窗口重放 1+2K 个分支。`--step-norm` 是五步所有选定分量合并后的 L2 范数，单位为原始控制命令。`--xyz-limit` 约束单个平移分量的绝对值，越界的窗口会被排除，不单侧裁剪。
 - `--seed` 固定窗口选择和随机方向。`--atol` 是回放历史状态与原动作复现使用的绝对容差。三套件共用 J，脚本会检查控制器配置与控制频率的一致性。
+- `--controller-compatibility panda-mounts` 为默认值。Object 使用 `OnTheGroundPanda`，OOD 和 Spatial 使用 `MountedPanda`。跨任务仅允许这两种 OSC_POSE 安装名称不同，控制频率、增益、动作尺度等其他字段仍须一致。`strict` 要求名称也相同。新计划按任务保存完整配置，回放按原任务严格核对，已有 v1 计划仍可继续。能一起拟合并不保证响应完全相同，请按套件检查验证误差。
+
+如果旧版在 `plan` 阶段报 `Incompatible controller or frequency`，尚未写出 `plan.json` 和 `cases/` 时，更新后可直接复用原目录重跑本节。若仍有不兼容，错误信息会显示差异字段和前后值。`--atol` 不参与控制器配置的比较。
 
 ## 4. 试跑和分批回放
 
