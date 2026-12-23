@@ -12,11 +12,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .alignment import GradientLabels, evaluate_alignment, format_alignment
 from .cache import FeatureCache, pair_batch
 from .checkpoint import load_checkpoint, save_checkpoint
 from .common import read_json, write_json
 from .data import PairIndex
-from .engine import evaluate_pairs, init_optimizer, make_predict, make_train_step
+from .engine import _check_alignment, evaluate_pairs, init_optimizer, make_alignment_predict, make_predict, make_train_step
 from .model import ScorerConfig, init_params
 from .reporting import format_training_epoch
 
@@ -41,6 +42,10 @@ class Args:
     action_mode: str = "full"
     resume: bool = False
     state_mode: str = "full"
+    gradient_labels: Path | None = None
+    gradient_weight: float = 0.
+    gradient_eps: float = 1e-6
+    selection: str = "preference"
 
 
 def _validation_warnings(train_index, validation_index):
@@ -77,10 +82,16 @@ def train(args):
             raise ValueError(name + " must be positive")
     if args.steps_per_epoch < 0 or args.seed < 0:
         raise ValueError("steps_per_epoch and seed must be nonnegative")
-    for name in ("learning_rate", "weight_decay", "grad_clip", "score_penalty"):
+    for name in ("learning_rate", "weight_decay", "grad_clip", "score_penalty", "gradient_weight"):
         value = getattr(args, name)
         if not math.isfinite(value) or value < 0 or (name in ("learning_rate", "grad_clip") and value == 0):
             raise ValueError("Invalid " + name)
+    if bool(args.gradient_weight) != (args.gradient_labels is not None):
+        raise ValueError("Use --gradient-labels together with a positive --gradient-weight")
+    if args.gradient_weight and args.action_mode != "full":
+        raise ValueError("Gradient alignment requires --action-mode full")
+    if args.selection not in ("preference", "joint") or (args.selection == "joint" and not args.gradient_weight):
+        raise ValueError("--selection joint requires gradient supervision")
     output = Path(args.output_dir)
     if output.exists() and not args.resume:
         raise FileExistsError("Choose a new output directory or explicitly use --resume")
@@ -108,6 +119,18 @@ def train(args):
     settings = {key: getattr(args, key) for key in (
         "batch_size", "learning_rate", "weight_decay", "grad_clip", "score_penalty", "seed")}
     settings["steps_per_epoch"] = steps
+    labels = None
+    selection = "validation macro_type_target_accuracy; macro_type_target_loss breaks ties"
+    if args.gradient_weight:
+        _check_alignment(config, args.gradient_eps)
+        labels = GradientLabels(args.gradient_labels, cache)
+        coverage = {index.split: labels.require_index(index, cache) for index in (train_index, validation_index)}
+        settings["gradient_alignment"] = dict(labels.identity, weight=args.gradient_weight,
+                                              eps=args.gradient_eps, selection=args.selection, coverage=coverage)
+        print("Gradient alignment: {} {} weight={} coverage={}".format(
+            labels.identity["method"], labels.identity["axes"], args.gradient_weight, coverage), flush=True)
+        if args.selection == "joint":
+            selection = "minimize validation balanced preference loss + gradient_weight * (1 - mean cosine)"
     priority = train_index.priority_sampling
     if priority:
         settings["pair_sampling"] = {key: priority[key] for key in ("policy", "factors", "max_window_multiplier")}
@@ -119,6 +142,7 @@ def train(args):
     identity = {"preferences_fingerprint": cache.fingerprint, "encoder": cache.encoder_metadata,
                 "model_config": dataclasses.asdict(config), "training_config": settings,
                 "training_cache_sha256": cache.sha256}
+    best_joint = float("inf")
     if args.resume:
         params, optimizer, saved = load_checkpoint(output / "last.npz")
         # Older checkpoints always include the state projection.
@@ -129,6 +153,8 @@ def train(args):
         normalization = saved["normalization"]
         start_epoch, best_metric, best_loss, bad_epochs = (
             saved["epoch"], saved["best_metric"], saved["best_loss"], saved["bad_epochs"])
+        if args.selection == "joint":
+            best_joint = saved["best_joint_loss"]
         if args.epochs <= start_epoch:
             raise ValueError("--epochs must exceed the resumed epoch")
         if bad_epochs >= args.patience:
@@ -145,7 +171,7 @@ def train(args):
                    devices=[str(device) for device in jax.devices()],
                    phase_sampling=train_index.phase_sampling, priority_sampling=priority,
                    validation_warnings=validation_warnings,
-                   selection="validation macro_type_target_accuracy; macro_type_target_loss breaks ties",
+                   selection=selection,
                    train_pairs=len(train_index.pair_rows), validation_pairs=len(validation_index.pair_rows)))
     if args.resume:
         run = read_json(output / "run.json")
@@ -155,8 +181,11 @@ def train(args):
                    resume_count=run.get("resume_count", 0) + 1)
         write_json(output / "run.json", run)
     step = make_train_step(config, normalization, args.learning_rate, args.weight_decay,
-                           args.grad_clip, args.score_penalty)
+                           args.grad_clip, args.score_penalty, gradient_weight=args.gradient_weight,
+                           gradient_eps=args.gradient_eps)
     predict = make_predict(config, normalization)
+    if labels:
+        alignment_predict = make_alignment_predict(config, normalization, args.gradient_eps)
     print("Train pairs: {}; validation: {}; balanced sampled steps/epoch: {}".format(
         len(train_index.pair_rows), len(validation_index.pair_rows), steps), flush=True)
     phase_mass = train_index.phase_sampling["expected"]
@@ -176,15 +205,21 @@ def train(args):
     print("Run directory: {}".format(output.resolve()), flush=True)
     print("train_objective includes confidence weights + score regularization; val_bal_loss is unweighted pair loss, "
           "averaged equally over type x target groups. These loss scales differ.", flush=True)
-    print("Selection: val_bal_acc first, val_bal_loss breaks ties; these are offline ranking metrics.", flush=True)
+    print("Selection: " + selection, flush=True)
     try:
         for epoch in range(start_epoch + 1, args.epochs + 1):
             started = time.monotonic()
             sampled = train_index.make_batch_indices(args.batch_size, steps, args.seed + epoch)
             losses = []
+            components = []
             for positions in sampled:
-                batch, _ = pair_batch(train_index, cache, positions)
-                params, optimizer, loss, grad_norm = step(params, optimizer, batch)
+                batch, rows = pair_batch(train_index, cache, positions)
+                if labels:
+                    labels.attach_pairs(batch, rows)
+                    params, optimizer, loss, grad_norm, aux = step(params, optimizer, batch)
+                    components.append(jax.device_get(aux))
+                else:
+                    params, optimizer, loss, grad_norm = step(params, optimizer, batch)
                 value, gradient = float(loss), float(grad_norm)
                 if not math.isfinite(value) or not math.isfinite(gradient):
                     raise FloatingPointError("Nonfinite optimization; last completed epoch is preserved")
@@ -192,8 +227,18 @@ def train(args):
             metrics, _ = evaluate_pairs(params, config, normalization, validation_index, cache,
                                         args.batch_size, predict=predict)
             metric, validation_loss = metrics["macro_type_target_accuracy"], metrics["macro_type_target_loss"]
-            improved = (metric > best_metric + 1e-8 or
-                        (abs(metric - best_metric) <= 1e-8 and validation_loss < best_loss - 1e-6))
+            if labels:
+                alignment = evaluate_alignment(params, validation_index, cache, labels,
+                                               args.batch_size, alignment_predict)
+                metrics["gradient_alignment"] = alignment
+                metrics["joint_loss"] = validation_loss + args.gradient_weight * (1 - alignment["overall"]["mean_cosine"])
+            if args.selection == "joint":
+                improved = metrics["joint_loss"] < best_joint - 1e-6
+                if improved:
+                    best_joint = metrics["joint_loss"]
+            else:
+                improved = (metric > best_metric + 1e-8 or
+                            (abs(metric - best_metric) <= 1e-8 and validation_loss < best_loss - 1e-6))
             if improved:
                 best_metric, best_loss, bad_epochs = metric, validation_loss, 0
             else:
@@ -201,12 +246,21 @@ def train(args):
             metadata = dict(identity, normalization=normalization, epoch=epoch,
                             best_metric=best_metric, best_loss=best_loss, bad_epochs=bad_epochs,
                             validation_metrics=metrics)
+            if args.selection == "joint":
+                metadata["best_joint_loss"] = best_joint
             if improved:
                 save_checkpoint(output / "best.npz", params, optimizer, metadata)
             save_checkpoint(output / "last.npz", params, optimizer, metadata)
             record = {"epoch": epoch, "train_loss": float(np.mean(losses)),
                       "sampled_phase_counts": dict(Counter(train_index.pair_rows[i]["phase"] for i in sampled.flat)),
                       "validation": metrics, "best": improved, "seconds": time.monotonic() - started}
+            if labels:
+                count = sum(int(c["gradient_count"]) for c in components)
+                record.update(train_preference_loss=float(np.mean([c["preference_loss"] for c in components])),
+                              train_gradient_loss=float(np.mean([c["gradient_loss"] for c in components])),
+                              train_gradient_count=count,
+                              train_gradient_cosine=(sum(float(c["gradient_count"] * c["gradient_cosine"])
+                                                         for c in components) / count if count else None))
             if priority:
                 observed = defaultdict(Counter)
                 for i in sampled.flat:
@@ -217,10 +271,17 @@ def train(args):
                 stream.write(json.dumps(record, allow_nan=False) + "\n")
             write_json(output / "validation_metrics.json", metrics)
             print(format_training_epoch(epoch, record["train_loss"], metrics, improved, bad_epochs, args.patience), flush=True)
+            if labels:
+                print("  train_pref={:.5f} train_grad={:.5f} valid_sides={} val_joint={:.5f} | {}".format(
+                    record["train_preference_loss"], record["train_gradient_loss"], count,
+                    metrics["joint_loss"], format_alignment(alignment)), flush=True)
             if bad_epochs >= args.patience:
                 break
         status = {"status": "complete", "completed_epoch": epoch, "best_validation_macro_accuracy": best_metric,
                   "stopped_early": epoch < args.epochs, "test_evaluated": False}
+        if args.selection == "joint":
+            status["best_validation_joint_loss"] = best_joint
+            status["selected_validation_macro_accuracy"] = status.pop("best_validation_macro_accuracy")
         write_json(output / "status.json", status)
         best_epoch = load_checkpoint(output / "best.npz")[2]["epoch"]
         print("{} after epoch {}. Best checkpoint: {} (epoch {}). Test was not evaluated.".format(
@@ -244,6 +305,13 @@ def main():
     parser.add_argument("--action-mode", choices=("full", "none"), default="full")
     parser.add_argument("--state-mode", choices=("full", "none"), default="full",
                         help="Use 'none' to omit the proprioceptive state projection during training and inference.")
+    parser.add_argument("--gradient-labels", type=Path, help="Train/validation directions from build_gradient_labels")
+    parser.add_argument("--gradient-weight", type=float, default=Args.gradient_weight,
+                        help="Weight on gradient alignment, disabled by default")
+    parser.add_argument("--gradient-eps", type=float, default=Args.gradient_eps,
+                        help="Floor on the joint action gradient L2 norm")
+    parser.add_argument("--selection", choices=("preference", "joint"), default=Args.selection,
+                        help="Early stop on original preference accuracy or combined validation loss")
     parser.add_argument("--resume", action="store_true")
     train(Args(**vars(parser.parse_args())))
 

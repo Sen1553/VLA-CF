@@ -8,7 +8,7 @@ import numpy as np
 
 from .cache import pair_batch
 from .metrics import aggregate_pair_metrics
-from .model import preference_loss, score
+from .model import joint_loss, preference_loss, score, score_alignment
 
 
 def init_optimizer(params):
@@ -17,10 +17,27 @@ def init_optimizer(params):
             "v": jax.tree_util.tree_map(jnp.zeros_like, params)}
 
 
+def _check_alignment(config, gradient_eps):
+    if config.action_mode != "full":
+        raise ValueError("Gradient alignment requires action_mode=full")
+    # The norm floor is squared in float32 on the compiled path.
+    if not np.sqrt(np.finfo(np.float32).tiny) <= gradient_eps <= np.sqrt(np.finfo(np.float32).max):
+        raise ValueError("Expected gradient_eps with a positive finite float32 square")
+
+
 def make_train_step(config, normalization, learning_rate=1e-4, weight_decay=1e-4,
-                    grad_clip=1.0, score_penalty=0.001):
+                    grad_clip=1.0, score_penalty=0.001, *, gradient_weight=0., gradient_eps=1e-6):
+    if not math.isfinite(gradient_weight) or gradient_weight < 0:
+        raise ValueError("gradient_weight must be finite and nonnegative")
+    if gradient_weight:
+        _check_alignment(config, gradient_eps)
+
     def step(params, optimizer, batch):
-        loss, grads = jax.value_and_grad(preference_loss)(params, config, normalization, batch, score_penalty)
+        if gradient_weight:
+            (loss, aux), grads = jax.value_and_grad(joint_loss, has_aux=True)(
+                params, config, normalization, batch, score_penalty, gradient_weight, gradient_eps)
+        else:
+            loss, grads = jax.value_and_grad(preference_loss)(params, config, normalization, batch, score_penalty)
         norm = jnp.sqrt(sum(jnp.sum(value ** 2) for value in jax.tree_util.tree_leaves(grads)))
         factor = jnp.minimum(1.0, grad_clip / (norm + 1e-8))
         grads = jax.tree_util.tree_map(lambda value: value * factor, grads)
@@ -33,9 +50,16 @@ def make_train_step(config, normalization, learning_rate=1e-4, weight_decay=1e-4
             return value - learning_rate * (direction + weight_decay * value)
 
         params = jax.tree_util.tree_map(update, params, m, v)
-        return params, {"step": count, "m": m, "v": v}, loss, norm
+        result = params, {"step": count, "m": m, "v": v}, loss, norm
+        return (*result, aux) if gradient_weight else result
 
     return jax.jit(step)
+
+
+def make_alignment_predict(config, normalization, gradient_eps=1e-6):
+    """Return per-match cosine, raw gradient norm and unit direction on the selected axes."""
+    _check_alignment(config, gradient_eps)
+    return jax.jit(lambda params, batch: score_alignment(params, config, normalization, batch, gradient_eps)[1:])
 
 
 def make_predict(config, normalization, ablate_actions=False):

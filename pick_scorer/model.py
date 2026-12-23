@@ -113,12 +113,67 @@ def score(params, config, normalization, context, context_mask, state, actions, 
 def preference_loss(params, config, normalization, batch, score_penalty=0.001):
     values = score(params, config, normalization, **{key: batch[key] for key in (
         "context", "context_mask", "state", "actions")})
+    return _paired_loss(values, batch["pair_weight"], score_penalty)
+
+
+def _paired_loss(values, pair_weight, score_penalty):
     positive, negative = jnp.split(values, 2)
     # Class/type balancing happens in the sampler, not via the raw pair counts.
     # Divide by batch size so a uniform batch of low-confidence grasp windows
     # retains its lower weight instead of canceling it by weight normalization.
-    loss = jnp.mean(batch["pair_weight"] * jax.nn.softplus(-(positive - negative)))
+    loss = jnp.mean(pair_weight * jax.nn.softplus(-(positive - negative)))
     return loss + score_penalty * jnp.mean(values ** 2)
+
+
+def score_alignment(params, config, normalization, batch, gradient_eps=1e-6):
+    """Score and compare each raw-action derivative with its own unit label.
+
+    The scorer never mixes examples. Differentiating the sum gives a separate
+    derivative for every row, including the negative side of each preference.
+    A negative score should increase when its action moves toward its prompt.
+    """
+    if config.action_mode != "full":
+        raise ValueError("Gradient alignment requires action_mode=full")
+    actions = batch["actions"]
+    target = batch["gradient_target"]
+    if (target.ndim != 3 or target.shape[:2] != actions.shape[:2]
+            or target.shape[-1] not in (2, 3)):
+        raise ValueError("Expected gradient_target with shape [N, horizon, 2 or 3]")
+    if "gradient_mask" in batch:
+        mask = batch["gradient_mask"]
+        if mask.shape != (actions.shape[0],):
+            raise ValueError("Expected gradient_mask with shape [N]")
+        target = jnp.where(mask[:, None, None] == 1, target, 0.)
+
+    def independent_scores(candidate):
+        values = score(params, config, normalization, batch["context"], batch["context_mask"],
+                       batch["state"], candidate)
+        return values.sum(), values
+
+    # Keep the mixed parameter/action derivative for the outer training grad.
+    gradient, values = jax.grad(independent_scores, has_aux=True)(actions)
+    selected = gradient[..., :target.shape[-1]]
+    squared = jnp.sum(selected ** 2, axis=(1, 2))
+    # Floor before taking the square root so backprop at a zero norm is finite.
+    scale = jax.lax.rsqrt(jnp.maximum(squared, gradient_eps ** 2))
+    unit = selected * scale[:, None, None]
+    cosine = jnp.clip(jnp.sum(unit * target, axis=(1, 2)), -1., 1.)
+    return values, cosine, jnp.sqrt(squared), unit
+
+
+def joint_loss(params, config, normalization, batch, score_penalty, gradient_weight, gradient_eps):
+    """Original preference objective plus alignment on valid prompt/window rows."""
+    values, cosines, _, _ = score_alignment(params, config, normalization, batch, gradient_eps)
+    weights = batch["pair_weight"]
+    preference = _paired_loss(values, weights, score_penalty)
+    # pair_batch places all positives first, followed by all negatives.
+    valid = (batch["gradient_mask"] == 1).astype(cosines.dtype)
+    count = jnp.sum(valid)
+    denominator = jnp.maximum(count, 1.)
+    alignment = jnp.sum(valid * jnp.concatenate([weights, weights]) * (1. - cosines)) / denominator
+    aux = dict(preference_loss=preference, gradient_loss=alignment, gradient_count=count,
+               gradient_cosine=jnp.sum(valid * cosines) / denominator)
+    return preference + gradient_weight * alignment, aux
 
 
 def action_gradient(params, config, normalization, context, context_mask, state, actions):
