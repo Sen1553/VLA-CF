@@ -79,7 +79,46 @@ def _statistics(rows):
                 mean_norm=float(norm.mean()), zero_count=int((norm == 0).sum()))
 
 
-def evaluate_alignment(params, index, cache, labels, batch_size, predict):
+def _swap_groups(index, measures, paired):
+    """For complete swaps only, group by target and recover the collection instruction."""
+    actual, alternate = defaultdict(dict), defaultdict(dict)
+    branches = {k: [] for k in ("matched", "alternate", "neither")}
+    for pair, margin in paired:
+        pos, neg = (index.matches[pair[s + "_match_id"]] for s in ("positive", "negative"))
+        window = index.windows[pos["window_id"]]
+        picked = window.get("trajectory_picked_object_id")
+        if picked and picked != pos["scoring_object_id"]:
+            raise ValueError("Recorded pick disagrees with the window target for " + pair["pair_id"])
+        for group, match in ((actual, pos), (alternate, neg)):
+            mid = match["match_id"]
+            group[match["scoring_object_id"]][mid] = measures[mid]
+
+        # Match the exact recorded instruction, as in replay_pick_guidance.
+        # Without an observed pick we cannot classify the original rollout.
+        prompt = window.get("collection_prompt") if picked else None
+        side = ("matched" if prompt == pos["scoring_prompt"] else
+                "alternate" if prompt == neg["scoring_prompt"] else "neither")
+        branches[side].append((pair, margin))
+
+    by_branch = {}
+    for side, rows in branches.items():
+        report = dict(pairs=len(rows), pair_ids=sorted(p["pair_id"] for p, _ in rows),
+                      windows=len({p["positive_window_id"] for p, _ in rows}),
+                      initial_states=len({p["positive_split_group_id"] for p, _ in rows}))
+        if side != "neither":
+            key, column = ("positive_match_id", 0) if side == "matched" else ("negative_match_id", 1)
+            # On a wrong pick, use the negative match's own instruction and
+            # its positive (toward-goal) reference direction, never its inverse.
+            report.update(_statistics([measures[p[key]] for p, _ in rows]))
+            report["prefer_own_fraction"] = (float(np.mean([m[column] > 0 for _, m in rows]))
+                                             if rows else None)
+        by_branch[side] = report
+    return dict(by_actual_target={k: _statistics(list(v.values())) for k, v in actual.items()},
+                by_alternate_target={k: _statistics(list(v.values())) for k, v in alternate.items()},
+                by_collection_branch=by_branch)
+
+
+def evaluate_alignment(params, index, cache, labels, batch_size, predict, *, group_swaps=False):
     """Score each eligible match once, irrespective of how often it is paired."""
     ids = sorted(mid for mid in index.matches if labels.valid[labels.row[mid]])
     if not ids or batch_size < 1:
@@ -104,13 +143,15 @@ def evaluate_alignment(params, index, cache, labels, batch_size, predict):
 
     # With the observation and actions fixed, each prompt should make its
     # gradient favor its own direction over the other prompt's direction.
-    margins = []
+    margins, paired = [], []
     for pair in index.pair_rows:
         p, n = pair["positive_match_id"], pair["negative_match_id"]
         if pair["pair_type"] != "instruction_swap" or p not in unit or n not in unit:
             continue
         difference = labels.target[labels.row[p]] - labels.target[labels.row[n]]
         margins.append((np.vdot(unit[p], difference), -np.vdot(unit[n], difference)))
+        if group_swaps:
+            paired.append((pair, margins[-1]))
     swap = {"pairs": len(margins), "both_prefer_own_fraction": None, "mean_margin": None}
     if margins:
         margins = np.asarray(margins, dtype=float)
@@ -119,7 +160,8 @@ def evaluate_alignment(params, index, cache, labels, batch_size, predict):
     return dict(labels=labels.identity, total_matches=len(index.matches),
                 overall=_statistics(list(measures.values())),
                 by_role={key: _statistics(rows) for key, rows in sides.items()},
-                by_task={key: _statistics(rows) for key, rows in by_task.items()}, instruction_swap=swap)
+                by_task={key: _statistics(rows) for key, rows in by_task.items()}, instruction_swap=swap,
+                **(_swap_groups(index, measures, paired) if group_swaps else {}))
 
 
 def format_alignment(report):
@@ -128,7 +170,22 @@ def format_alignment(report):
 
     overall, roles, swap = report["overall"], report["by_role"], report["instruction_swap"]
     both = swap["both_prefer_own_fraction"]
-    return ("Gradient | valid={}/{} cos={} matched={} alternate={} swap_both={} (n={})".format(
+    line = ("Gradient | valid={}/{} cos={} matched={} alternate={} swap_both={} (n={})".format(
         overall["count"], report["total_matches"], fmt(overall["mean_cosine"]),
         fmt(roles["matched"]["mean_cosine"]), fmt(roles["alternate"]["mean_cosine"]),
         "{:.1%}".format(both) if both is not None else "n/a", swap["pairs"]))
+    if "by_collection_branch" not in report:
+        return line
+    lines = [line, "Complete swaps only | cosine for each instruction"]
+    for group in ("by_actual_target", "by_alternate_target"):
+        lines.append("{} | ".format(group) + "  ".join(
+            "{}={} (n={})".format(k, fmt(v["mean_cosine"]), v["count"]) for k, v in sorted(report[group].items())))
+    branches = report["by_collection_branch"]
+    for key in ("matched", "alternate"):
+        v = branches[key]
+        lines.append("Collection {} | pairs={} states={} cos={} positive={} prefer_own={}".format(
+            key, v["pairs"], v["initial_states"], fmt(v["mean_cosine"]),
+            "{:.1%}".format(v["positive_fraction"]) if v["pairs"] else "n/a",
+            "{:.1%}".format(v["prefer_own_fraction"]) if v["pairs"] else "n/a"))
+    lines.append("Collection neither/unverified | pairs={}".format(branches["neither"]["pairs"]))
+    return "\n".join(lines)

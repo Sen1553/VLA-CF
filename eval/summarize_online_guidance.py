@@ -75,7 +75,8 @@ def closing_dy_mm(steps):
     return None
 
 
-def load_pairs(inputs):
+def load_pairs(inputs, *, pair_details=None):
+    """Optionally retain extra diagnostics from the two validated trajectories."""
     reports = sorted({p for root in inputs for p in (
         [root] if root.is_file() else root.rglob("paired_guidance.json"))})
     if not reports:
@@ -124,6 +125,8 @@ def load_pairs(inputs):
                              baseline_close10_dy_mm=closing_dy_mm(pair[0][2]),
                              guided_close10_dy_mm=closing_dy_mm(pair[1][2]),
                              first5_xy_l2=first_xy_difference(*pair), report=str(path)))
+            if pair_details is not None:
+                rows[-1]["protocol"] = pair_details(*pair)
         if n != data["valid_pairs"]:
             raise ValueError("Incorrect valid pair count in " + str(path))
     if not rows:
