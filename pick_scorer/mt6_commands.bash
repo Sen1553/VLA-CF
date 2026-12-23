@@ -54,6 +54,34 @@ _mt_ckpt() {
   esac
 }
 
+# Isolate the simulator from ~/.libero/config.yaml and other LIBERO checkouts.
+_mt_libero_config() {
+  "$LAB" - "$MT_ROOT" <<'PY'
+import hashlib
+from pathlib import Path
+import sys
+import yaml
+
+repo = Path.cwd()
+root = repo / "libero/libero"
+paths = dict(benchmark_root=root, bddl_files=root/"bddl_files", init_states=root/"init_files",
+             assets=root/"assets", conditions=root/"conditions", datasets=repo/"datasets")
+for key, path in paths.items():
+    if key != "datasets" and not path.is_dir():
+        raise SystemExit(f"Missing local LIBERO {key}: {path}")
+config = {key: str(path) for key, path in paths.items()}
+directory = Path(sys.argv[1]) / ("libero_config_" + hashlib.sha256(str(root).encode()).hexdigest()[:12])
+directory.mkdir(parents=True, exist_ok=True)
+file = directory / "config.yaml"
+if not file.exists():
+    with file.open("x", encoding="utf-8") as stream:
+        yaml.safe_dump(config, stream)
+if yaml.safe_load(file.read_text(encoding="utf-8")) != config:
+    raise SystemExit(f"Unexpected MT6 LIBERO configuration in {file}")
+print(directory)
+PY
+}
+
 # Find a matching cache only when the user has not set FEAT.
 mt_check() {
   local f t suite tid split requested rival label_file
@@ -194,6 +222,10 @@ mt_replay() {
     run) ;;
     *) echo 'Use check, pilot or run' >&2; return 2 ;;
   esac
+  if [[ ${2:-run} != check ]]; then
+    local -x LIBERO_CONFIG_PATH
+    LIBERO_CONFIG_PATH=$(_mt_libero_config) || return
+  fi
   if [[ -n ${3:-} ]]; then models=("$3"); fi
   for model in "${models[@]}"; do
     _mt_ckpt "$model" >/dev/null || return
@@ -229,6 +261,8 @@ mt_online() {
   local model="$1" t="$2" start="${3:-25}" suite tid split requested rival label_file
   _mt_task "$t" || return
   _mt_ckpt "$model" >/dev/null || return
+  local -x LIBERO_CONFIG_PATH
+  LIBERO_CONFIG_PATH=$(_mt_libero_config) || return
   nice -n 10 "$LAB" -u -m eval.main_cf --args.host 127.0.0.1 --args.port 8001 \
     --args.task_suite_name "libero_cf_$suite" --args.starting_task_id "$tid" --args.num_tasks 1 \
     --args.init_state_start "$start" --args.num_trials_per_task 5 --args.guidance_arm paired \

@@ -68,6 +68,8 @@ mt_export object04
 
 ### 2.2 首次试跑
 
+`mt_replay` 和 `mt_online` 使用当前仓库的 `libero/libero` 资源。函数会在 `$MT_ROOT` 下生成独立的 LIBERO 配置，仅在调用期间设置 `LIBERO_CONFIG_PATH`，保留其他仓库和 `~/.libero/config.yaml` 的设置。原始采集记录的 BDDL 校验仍然生效。若旧版本因找不到 BDDL 中断，更新代码后在终端 B 重新执行 `source pick_scorer/mt6_commands.bash`，直接重试中断的回放。
+
 ```bash
 mt_replay object01 check
 mt_replay object01 pilot
