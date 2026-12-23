@@ -248,12 +248,34 @@ mt_motion() {
 
 # Stage 3. Start one model at a time in terminal A.
 mt_serve() {
-  local ckpt
+  local ckpt strength="${2:-5}"
   ckpt=$(_mt_ckpt "$1") || return
   PYTHONPATH="$PWD/openpi-cf/src:$PWD/openpi-cf/packages/openpi-client/src:$PYTHONPATH" \
     "$PY" -u -m pick_scorer.serve_guided --checkpoint-dir "$PI" --checkpoint "$ckpt" \
     --preferences-dir "$PREF" --axes xy --normalization unit --max-time 0.5 \
-    --strength 5 --seed 7 --host 127.0.0.1 --port 8001
+    --strength "$strength" --seed 7 --host 127.0.0.1 --port 8001
+}
+
+# Run one strength and one duration, serially. Optional task names follow the cap.
+# mt_sweep 2                 all six tasks until first close
+# mt_sweep 5 20 object09     only Object09, first 20 actions or first close
+mt_sweep() {
+  if (( $# == 0 )); then
+    echo 'Usage: mt_sweep STRENGTH [MAX_STEPS [TASK ...]]' >&2
+    return 2
+  fi
+  local strength="$1" cap="${2:-0}" t suite tid split requested rival label_file
+  local -a tasks=("${@:3}")
+  if (( ! ${#tasks[@]} )); then tasks=("${MT_TASKS[@]}"); fi
+  for t in "${tasks[@]}"; do _mt_task "$t" || return; done
+  local -x LIBERO_CONFIG_PATH
+  LIBERO_CONFIG_PATH=$(_mt_libero_config) || return
+  nice -n 10 "$LAB" -u -m eval.sweep_aligned --reference "$MT_ROOT" --checkpoint "$ALIGNED" \
+    --strength "$strength" --max-steps "$cap" --tasks "${tasks[@]}"
+}
+
+mt_sweep_summary() {
+  "$LAB" -m eval.sweep_aligned --reference "$MT_ROOT" --checkpoint "$ALIGNED" --tasks "${MT_TASKS[@]}"
 }
 
 # Run a single 5-state task batch in terminal B.

@@ -53,6 +53,11 @@ class Args:
     guidance_arm: str = "auto"
     # Replan immediately after the first positive gripper command or a stable lift.
     guidance_stop: Literal["pick_complete", "first_close"] = "pick_complete"
+    # Optional limit on guided policy actions, excluding simulator warm-up.
+    # With first_close, zero means no additional limit.
+    guidance_max_steps: int = 0
+    expected_guidance_strength: Optional[float] = None
+    expected_scorer_sha256: Optional[str] = None
     # Pause between queries, check Linux memory/taint and use a single encoder thread.
     low_load: bool = False
     # Validate server-side masking; observations and prompts are not changed here.
@@ -271,14 +276,15 @@ def eval_libero(args: Args) -> Optional[Dict]:
     )
     online_arm = None
     online_records = []
-    if (args.guidance_arm != "auto" or args.guidance_stop != "pick_complete"
+    if (args.guidance_arm != "auto" or args.guidance_stop != "pick_complete" or args.guidance_max_steps
+            or args.expected_guidance_strength is not None or args.expected_scorer_sha256 is not None
             or (isinstance(server_metadata, dict) and server_metadata.get("guidance_stop"))):
         if __package__:
             from . import online_pick_guidance as online
         else:
             import online_pick_guidance as online
         online_arm = online.check_server(args, server_metadata, outcome_metrics_enabled)
-        online_settings = online.effective_settings(server_metadata, args.guidance_stop)
+        online_settings = online.effective_settings(server_metadata, args.guidance_stop, args.guidance_max_steps)
     task_metadata = {}
     if outcome_metrics_enabled:
         task_metadata = _task_metrics.load_task_metadata(
@@ -332,8 +338,9 @@ def eval_libero(args: Args) -> Optional[Dict]:
         )
     logging.info("Rollout output directory: %s", save_path)
     if online_arm:
-        logging.info("Online arm=%s strength=%s stop=%s", online_arm, online_settings["guidance_strength"],
-                     online_settings["guidance_stop"])
+        logging.info("Online arm=%s strength=%s stop=%s max_guided_steps=%s", online_arm,
+                     online_settings["guidance_strength"], online_settings["guidance_stop"],
+                     args.guidance_max_steps or "unlimited")
     logging.info("Server policy mode: %s", policy_mode if policy_mode is not None else "unknown")
     logging.info("Server input modality: %s", input_modality if input_modality is not None else "unknown")
     if outcome_metrics_enabled:
@@ -464,8 +471,9 @@ def eval_libero(args: Args) -> Optional[Dict]:
             action_plan = collections.deque()
             experiment = None
             if online_arm:
-                experiment = online.OnlineEpisode(online_arm, task_spec, initial_states[episode_idx],
-                                                  server_metadata.get("scene_id"), guidance_stop=args.guidance_stop)
+                experiment = online.OnlineEpisode(
+                    online_arm, task_spec, initial_states[episode_idx], server_metadata.get("scene_id"),
+                    guidance_stop=args.guidance_stop, guidance_max_steps=args.guidance_max_steps)
             try:
                 if experiment:
                     env.seed(args.seed)

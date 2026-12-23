@@ -162,3 +162,45 @@ mt_summary
 - 输出文件禁止覆盖。若仅第二个模型中断，可按需单独执行 `mt_eval object01 aligned`、`mt_export object01 aligned` 或 `mt_replay object01 run aligned`。汇总失败只重试 `mt_motion object01` 或 `mt_compare object01`。不删除旧数据。
 - 新一轮可在两个终端加载函数前设置 `MT_TAG=mt6_v2`。若扩大到更多初态，同一轮在两个服务下分别增加起点 30、35、40、45 的批次，最后再做在线汇总。不同批次不要混入已汇总过的目录。
 - 这套命令只使用已存在的评估程序。要测量三个 suite 的整任务泛化，需要重新设计训练时的任务留出。本轮不重划已有测试集。
+
+## 4. Aligned 强度与提前停止实验
+
+复用 `mt6_v1/<任务>/online.json`，每个任务仍用初态 25–29。已有的 Baseline、Full 强度 5 和 Aligned 强度 5 沿用原记录。新增配置只用 Aligned，不重训，不需要额外的离线回放。
+
+在 Ubuntu 的两个 Bash 终端分别加载函数。此前设置过其他 MT_TAG 时先切回原实验目录。
+
+```bash
+cd ~/data/new_python_project/CRL_Project/VLA-CF
+export MT_TAG=mt6_v1
+source pick_scorer/mt6_commands.bash
+```
+
+在终端 B 先执行 `mt_sweep_summary`。首次应看到 30 个配对初态，Baseline、Full 和 Aligned 分别抓对 6、7、9 次。若只想检查命令和配置，可执行以下命令，无需启动服务。
+
+```bash
+"$LAB" -m eval.sweep_aligned --reference "$MT_ROOT" --checkpoint "$ALIGNED" \
+  --strength 5 --max-steps 20 --tasks object09 --dry-run
+```
+
+每行先在终端 A 启动服务，等待就绪，再运行终端 B 的命令。一个强度完成后在 A 按 Ctrl+C，再启动下一个强度。最后两行共用强度 5 服务。
+
+| 比较条件 | 终端 A | 终端 B |
+|---|---|---|
+| 强度 1，首次闭爪停止 | `mt_serve aligned 1` | `mt_sweep 1` |
+| 强度 2，首次闭爪停止 | `mt_serve aligned 2` | `mt_sweep 2` |
+| 强度 3，首次闭爪停止 | `mt_serve aligned 3` | `mt_sweep 3` |
+| 强度 5，最多 20 步 | `mt_serve aligned 5` | `mt_sweep 5 20` |
+| 强度 5，最多 30 步 | 保持运行 | `mt_sweep 5 30` |
+
+- `mt_sweep 强度 [步数上限 [任务名 ...]]` 的上限为 0 或省略时沿用首次闭爪停止。正数须为 5 的倍数。先运行 `mt_sweep 1 0 object09` 可试跑单任务，再执行 `mt_sweep 1` 会复核并跳过已经完成的任务。
+- 上限按实际执行的机器人动作计，从等待动作结束后的第一个动作开始。20 步对应最多 4 次查询，30 步对应最多 6 次查询。每次查询仍然只引导后 5/10 个去噪步骤。首次闭爪和步数上限谁先到就停引导。后续继续执行任务。首次闭爪时两臂均照常丢弃队列余量并重规划。日志 `stop_step` 仍表示首次闭爪的零基下标，实际引导时长与原因见 `guided_steps`、`guidance_end_reason`。
+- 每组依次运行 6 个任务，每任务 5 个初态，分别执行有引导和无引导，共 60 条轨迹。5 个新配置共 300 条轨迹，独立配对初态仍为 30 个。重复执行无引导用于核对初态、指令、动作摘要及结果。按任务释放仿真进程。中断后重跑同一命令，只有通过校验的完整任务会跳过。若已生成报告但校验失败，先检查报错，保留原始文件。
+- 轨迹和视频保存在 `rollouts/mt6_v1_<任务>_sweep/` 的各配置目录中。`close_h20` 和 `close_h30` 对应两种步数上限。原有实验目录不变。
+
+### 汇总与解读
+
+在终端 B 运行 `mt_sweep_summary`。输出位于 `$MT_ROOT/aligned_sweep/` 的 `summary.csv`、`episodes.csv`、`summary.json`。本命令会从本机已有的原始 rollout 日志重建这些汇总文件，先在 Ubuntu 端执行再复制结果。每个配置只在六任务都齐全后显示总计，缺失任务列为 pending。
+
+- `Pick`、`Place`、`NoPick` 为首抓正确、完整任务成功、未抓取的次数。对不同强度优先比较 `+/-base`，对不同停止时机比较 `+/-s5`。两个数是相对对应参照新增的首抓成功数和损失数，含未抓取的转换。
+- `XY_L2` 为前五步动作相对无引导的 XY 改变量中位数，单位为控制命令单位。`Steps` 为实际引导步数中位数，`CapHits` 为达到步数上限而停引导的次数。旧版记录缺失的字段显示短横线。
+- `summary.csv` 中的 `validation` 汇总五个训练见过的任务，`spatial10` 单独列出。先用验证任务比较参数，保留 Spatial10 作探索性整任务留出对照。原始六任务结果已被查看，正式结论需要额外未用于调参的初态或任务。

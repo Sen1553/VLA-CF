@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -62,6 +63,40 @@ class PickStopTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 online.check_server(args, server, True)
 
+    def test_guidance_horizon_and_server_strength_checked_before_rollout(self):
+        args = load_evaluator_definitions()["Args"](guidance_arm="guided", guidance_stop="first_close")
+        self.assertEqual(args.guidance_max_steps, 0)
+        self.assertIsNone(args.expected_guidance_strength)
+        self.assertEqual(online.check_server(args, metadata(), True), "guided")
+        args.expected_guidance_strength = 2.
+        args.guidance_max_steps = 5
+        with self.assertRaises(ValueError):
+            online.check_server(args, metadata(), True)
+        server = dict(metadata(), guidance_strength=2.)
+        args.expected_scorer_sha256 = "b" * 64
+        with self.assertRaises(ValueError):
+            online.check_server(args, server, True)
+        args.expected_scorer_sha256 = server["scorer_sha256"]
+        self.assertEqual(online.check_server(args, server, True), "guided")
+        for mode, cap in (("first_close", -5), ("first_close", 7), ("pick_complete", 5)):
+            with self.subTest(mode=mode, cap=cap), self.assertRaises(ValueError):
+                args.guidance_stop, args.guidance_max_steps = mode, cap
+                online.check_server(args, server, True)
+
+    def test_early_episode_end_counts_only_executed_guided_commands(self):
+        spec = dict(original_training=dict(suite="suite", task="task"), following_condition="on a b")
+        episode = online.OnlineEpisode("guided", spec, [0.], guidance_stop="first_close", guidance_max_steps=5)
+        obs = dict(robot0_gripper_qpos=[.04, -.04], robot0_eef_pos=[0., 0., .1])
+        with patch.object(online, "FirstPickMetric") as metric:
+            metric.return_value.step = None
+            episode.begin(None, obs)
+            episode.request(0)
+            for step in range(3):
+                episode.after_action(step, obs, -1., [])
+            row = episode.result(0, 0, dict(status="valid", following=dict(success=False)))
+        self.assertIsNone(row["stop_step"])
+        self.assertEqual((row["guided_steps"], row["guidance_end_reason"]), (3, "episode_end"))
+
 
 class OutputTagsTest(unittest.TestCase):
     def test_settings_and_arms_have_unambiguous_tags(self):
@@ -88,7 +123,13 @@ class PairedRolloutTest(unittest.TestCase):
     def test_first_close_replans_both_arms_before_reference_pick_and_continues_to_place(self):
         self._check_rollout("first_close", "close", 2)
 
-    def _check_rollout(self, mode, tag, stop):
+    def test_capped_guidance_keeps_later_first_close_replan_in_both_arms(self):
+        self._check_rollout("first_close", "close_h5", 7, cap=5)
+
+    def test_first_close_still_stops_guidance_before_horizon(self):
+        self._check_rollout("first_close", "close_h10", 2, cap=10)
+
+    def _check_rollout(self, mode, tag, stop, *, cap=0):
         ns = load_evaluator_definitions()
         suite = "libero_cf_spatial"
         db = read_json(CONDITIONS_DIR / (suite + ".json"))
@@ -151,8 +192,8 @@ class PairedRolloutTest(unittest.TestCase):
             requests[-1].append(request)
             actions = np.zeros((10, 7))
             actions[:, 6] = 1.
-            if mode == "first_close" and len(requests[-1]) == 1:
-                actions[:2, 6] = -1.
+            if mode == "first_close":
+                actions[:max(0, stop - len(executed[-1])), 6] = -1.
             actions[:, 0] = float(request["guidance_enabled"])
             return {"actions": actions}
 
@@ -173,7 +214,7 @@ class PairedRolloutTest(unittest.TestCase):
         })
         args = ns["Args"](task_suite_name=suite, starting_task_id=9, num_tasks=1, init_state_start=20,
                           num_trials_per_task=2, num_steps_wait=1, guidance_arm="paired",
-                          guidance_stop=mode, low_load=True)
+                          guidance_stop=mode, guidance_max_steps=cap, low_load=True)
         previous = os.getcwd()
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
             try:
@@ -188,6 +229,10 @@ class PairedRolloutTest(unittest.TestCase):
                 rows, excluded, settings = load_pairs([group])
                 self.assertEqual((len(rows), excluded, settings["guidance_strength"]), (2, 0, 5.))
                 self.assertEqual(settings["guidance_stop"], "client_" + mode + "_v1")
+                if cap:
+                    self.assertEqual(settings["guidance_max_steps"], cap)
+                else:
+                    self.assertNotIn("guidance_max_steps", settings)
                 for path in group.glob("*/run_config.json"):
                     config = read_json(path)
                     self.assertEqual(config["online_settings"], settings)
@@ -198,21 +243,41 @@ class PairedRolloutTest(unittest.TestCase):
                 self.assertIn(f"rollout_spatial10_baseline_xy_unit_s0_vs5_t0.5_n10_k5_seed7_{tag}_020_deviation_only", stems)
                 for writer, index in ((ns["imageio"].mimwrite, 0), (ns["_save_points_as_ply"], 1)):
                     self.assertEqual({call.args[index].stem for call in writer.call_args_list}, stems)
+                if cap and cap <= stop:
+                    # Changing only a query flag leaves the episode summary intact.
+                    # The loader must enforce the cap independently of first close.
+                    path = next(group.glob("*-guided-*/trajectories/*.json"))
+                    trajectory = read_json(path)
+                    queries = trajectory["pick_guidance"]["queries"]
+                    self.assertEqual([q["step"] for q in queries], [0, 5, 8, 13])
+                    self.assertFalse(queries[1]["guidance_enabled"])
+                    queries[1]["guidance_enabled"] = True
+                    path.write_text(json.dumps(trajectory), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        load_pairs([group])
             finally:
                 os.chdir(previous)
         self.assertEqual(report["wrong_to_correct"], 2)
         self.assertEqual(report["guided"]["following_success_rate"], 1.)
         self.assertEqual(report["baseline"]["following_success_rate"], 0.)
+        guided_steps = min(stop + 1, cap) if cap else stop + 1
         for i in range(2):
             g, b = requests[i], requests[i+2]
             self.assertEqual([q["guidance_query_key"] for q in b], [q["guidance_query_key"] for q in g])
             self.assertEqual([q["guidance_enabled"] for q in b], [False]*4)
-            self.assertEqual([q["guidance_enabled"] for q in g], [True, stop == 6, False, False])
-            self.assertEqual(executed[i], [1.]*(stop+1) + [0.]*(13-stop))
+            self.assertEqual([q["guidance_enabled"] for q in g], [True, guided_steps > 5, False, False])
+            self.assertEqual(executed[i], [1.]*guided_steps + [0.]*(14-guided_steps))
+            self.assertEqual(executed[i+2], [0.]*14)
             row = report["episodes"]["guided"][i]
             self.assertEqual((row["reference_step"], row["stop_step"], row["discarded_actions"]),
                              (4, stop, 4 - stop % 5))
-            self.assertEqual(report["episodes"]["baseline"][i]["stop_step"], stop)
+            baseline = report["episodes"]["baseline"][i]
+            self.assertEqual((baseline["stop_step"], baseline["discarded_actions"]), (stop, 4 - stop % 5))
+            if cap:
+                self.assertEqual((row["guidance_max_steps"], baseline["guidance_max_steps"]), (cap, cap))
+                self.assertEqual((row["guided_steps"], baseline["guided_steps"]), (guided_steps, 0))
+                self.assertEqual(row["guidance_end_reason"], "max_steps" if cap <= stop else "first_close")
+                self.assertEqual(baseline["guidance_end_reason"], "baseline")
             self.assertEqual(row["init_state_id"], 20+i)
 
 

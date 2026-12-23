@@ -96,12 +96,20 @@ SERVER_SETTINGS = (
 )
 
 
-def effective_settings(server, guidance_stop):
+def check_step_limit(limit, mode):
+    if type(limit) is not int or limit < 0 or limit % 5 or (limit and mode != "first_close"):
+        raise ValueError("guidance_max_steps must be 0 or a positive multiple of 5 with first_close")
+
+
+def effective_settings(server, guidance_stop, guidance_max_steps=0):
     """Keep the wire handshake intact. The client decides when to disable guidance."""
     settings = {key: server[key] for key in SERVER_SETTINGS}
     if guidance_stop not in STOP_TAGS:
         raise ValueError("Unknown guidance stop mode: " + str(guidance_stop))
     settings["guidance_stop"] = "client_" + guidance_stop + "_v1"
+    check_step_limit(guidance_max_steps, guidance_stop)
+    if guidance_max_steps:
+        settings["guidance_max_steps"] = guidance_max_steps
     return settings
 
 
@@ -117,6 +125,13 @@ def check_server(args, server, outcome_metrics_enabled):
             or server.get("input_modality") != "vision_language"
             or server.get("sampling_num_steps") != 10):
         raise ValueError("Expected the updated pick_scorer.serve_guided and a state-free Scorer")
+    check_step_limit(getattr(args, "guidance_max_steps", 0), getattr(args, "guidance_stop", None))
+    expected = getattr(args, "expected_guidance_strength", None)
+    if expected is not None and server["guidance_strength"] != expected:
+        raise ValueError(f"Expected guidance strength {expected}, got {server['guidance_strength']}")
+    checkpoint = getattr(args, "expected_scorer_sha256", None)
+    if checkpoint is not None and server["scorer_sha256"] != checkpoint:
+        raise ValueError("Wrong Scorer checkpoint on the guidance server")
     arm = args.guidance_arm
     if arm == "auto":
         arm = "guided" if server["guidance_strength"] > 0 else "baseline"
@@ -144,6 +159,8 @@ def output_tags(args, server, arm):
         seed += f"_env{args.seed}"
     prefix = f'{server["guidance_axes"]}_{server["guidance_normalization"]}'
     stop_tag = STOP_TAGS[args.guidance_stop]
+    if getattr(args, "guidance_max_steps", 0):
+        stop_tag += f"_h{args.guidance_max_steps}"
     suffix = (f't{number(server["guidance_max_time"])}_n{int(server["sampling_num_steps"])}'
               f'_k{args.replan_steps}_{seed}_{stop_tag}')
     group = f"{prefix}_s{strength}_{suffix}"
@@ -156,7 +173,9 @@ def output_tags(args, server, arm):
 
 
 class OnlineEpisode:
-    def __init__(self, arm, spec, initial_state, scene_restriction=None, *, guidance_stop="pick_complete"):
+    def __init__(self, arm, spec, initial_state, scene_restriction=None, *, guidance_stop="pick_complete",
+                 guidance_max_steps=0):
+        check_step_limit(guidance_max_steps, guidance_stop)
         source = spec["original_training"]
         scene = source["suite"] + "/" + source["task"]
         if scene_restriction not in (None, scene):
@@ -165,6 +184,8 @@ class OnlineEpisode:
         self.group = scene + "/" + digest
         self.arm = arm
         self.guidance_stop = guidance_stop
+        self.guidance_max_steps = guidance_max_steps
+        self.guided_steps = 0
         self.target = spec["following_condition"].split()[1]
         self.queries = []
         self.stop = self.metric = None
@@ -176,14 +197,19 @@ class OnlineEpisode:
 
     def request(self, step):
         # No simulator evidence, pick labels or target identity enter the request.
+        # The cap falls on a query boundary. Do not change the close detector:
+        # both arms must still flush the action queue at the first close.
+        within_limit = not self.guidance_max_steps or step < self.guidance_max_steps
         fields = {
-            "guidance_enabled": self.arm == "guided" and self.stop.stop_step is None,
+            "guidance_enabled": self.arm == "guided" and self.stop.stop_step is None and within_limit,
             "guidance_query_key": picks.guidance_query_key(self.group, 0, step),
         }
         self.queries.append(dict(fields, step=step))
         return fields
 
     def after_action(self, step, obs, command, action_plan):
+        if self.queries[-1]["guidance_enabled"]:
+            self.guided_steps += 1
         if self.stop.update(step, obs["robot0_gripper_qpos"], command, obs["robot0_eef_pos"][2]):
             # Replan on the very next step in both arms. This drops even a
             # partial guided chunk, without changing the first-pick metric.
@@ -195,9 +221,19 @@ class OnlineEpisode:
         valid = metrics["status"] == "valid"
         stop = self.stop.stop_step if self.stop else None
         picked = self.metric.step if self.metric else None
+        if self.arm == "baseline":
+            reason = "baseline"
+        elif stop is not None and (not self.guidance_max_steps or stop < self.guidance_max_steps):
+            reason = self.guidance_stop
+        elif self.guidance_max_steps and self.guided_steps == self.guidance_max_steps:
+            reason = "max_steps"
+        else:
+            reason = "episode_end"
         return dict(
             arm=self.arm, task_id=task, init_state_id=init, split_group_id=self.group,
             guidance_stop=self.guidance_stop,
+            **({"guidance_max_steps": self.guidance_max_steps} if self.guidance_max_steps else {}),
+            guided_steps=self.guided_steps, guidance_end_reason=reason,
             status=metrics["status"], requested_object=self.target,
             first_pick=self.metric.outcome if valid else None,
             picked_object=self.metric.picked if self.metric else None,

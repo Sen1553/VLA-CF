@@ -48,16 +48,37 @@ def first_xy_difference(b, g):
     return value
 
 
-def check_first_close(log, steps):
+def check_first_close(log, steps, limit=0):
     """Check the executed trigger, queue flush and latch independently of pick success."""
+    if (type(limit) is not int or limit < 0 or limit % 5
+            or log.get("guidance_max_steps", 0) != limit):
+        raise ValueError("Inconsistent guidance_max_steps")
     stop = next((i for i, step in enumerate(steps) if step["action"][6] > 0), None)
     if log["stop_step"] != stop:
         raise ValueError("Stop step does not match first executed close")
     queries = log["queries"]
     if stop is not None and stop + 1 < len(steps) and not any(q["step"] == stop + 1 for q in queries):
         raise ValueError("Expected immediate replan after first close")
+    if limit or "guided_steps" in log:
+        # The first close is the only event that can truncate an action chunk.
+        end = len(steps) if stop is None else stop + 1
+        expected = list(range(0, end, 5)) + list(range(end, len(steps), 5))
+        if [q["step"] for q in queries] != expected:
+            raise ValueError("Unexpected replan steps for first-close protocol")
+        guided = log["arm"] == "guided"
+        count = min(end, limit or end) if guided else 0
+        reason = "episode_end"
+        if not guided:
+            reason = "baseline"
+        elif stop is not None and count == stop + 1:
+            reason = "first_close"
+        elif limit and count == limit:
+            reason = "max_steps"
+        if log.get("guided_steps") != count or log.get("guidance_end_reason") != reason:
+            raise ValueError("Incorrect guided steps or guidance end reason")
     for q in queries:
-        enabled = log["arm"] == "guided" and (stop is None or q["step"] <= stop)
+        enabled = (log["arm"] == "guided" and (stop is None or q["step"] <= stop)
+                   and (not limit or q["step"] < limit))
         if q["guidance_enabled"] != enabled:
             raise ValueError("Unexpected guidance flag for first-close protocol")
 
@@ -116,12 +137,13 @@ def load_pairs(inputs, *, pair_details=None):
                 if not traj or any(traj[0].get(k) != v for k, v in record.items()):
                     raise ValueError("Missing or inconsistent trajectory for {} {} in {}".format(arm, key, path))
                 if settings.get("guidance_stop") == "client_first_close_v1":
-                    check_first_close(traj[0], traj[2])
+                    check_first_close(traj[0], traj[2], settings.get("guidance_max_steps", 0))
                 pair.append(traj)
             rows.append(dict(suite=suite, task_id=key[0], init_state_id=key[1],
                              target=b["requested_object"], baseline=b["first_pick"], guided=g["first_pick"],
                              baseline_object=b["picked_object"], guided_object=g["picked_object"],
                              baseline_success=b["following_success"], guided_success=g["following_success"],
+                             guided_steps=g.get("guided_steps"), guidance_end_reason=g.get("guidance_end_reason"),
                              baseline_close10_dy_mm=closing_dy_mm(pair[0][2]),
                              guided_close10_dy_mm=closing_dy_mm(pair[1][2]),
                              first5_xy_l2=first_xy_difference(*pair), report=str(path)))

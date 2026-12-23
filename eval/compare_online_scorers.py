@@ -16,9 +16,10 @@ def _protocol(baseline, guided):
         if log["arm"] != arm or not prompt or len(steps) < 5:
             raise ValueError("Missing prompt, wrong arm or incomplete first action chunk")
         stop = log["stop_step"]
+        limit = log.get("guidance_max_steps", 0)
         for q in log["queries"]:
             step = q["step"]
-            enabled = arm == "guided" and (stop is None or step <= stop)
+            enabled = arm == "guided" and (stop is None or step <= stop) and (not limit or step < limit)
             if (q["guidance_query_key"] != guidance_query_key(log["split_group_id"], 0, step)
                     or q["guidance_enabled"] != enabled):
                 raise ValueError("Incorrect sampling key or online guidance flag")
@@ -42,6 +43,8 @@ def _load(root, checkpoint):
             cfg = read(path.parent.parent / Path(run).name / "run_config.json")
             args = cfg["args"]
             if (args["guidance_arm"] != arm or cfg["online_settings"] != settings
+                    or args.get("guidance_max_steps", 0) != settings.get("guidance_max_steps", 0)
+                    or cfg["server_metadata"]["guidance_strength"] != settings["guidance_strength"]
                     or cfg["server_metadata"]["scorer_sha256"] != settings["scorer_sha256"]):
                 raise ValueError("Run configuration disagrees with " + report)
             configs.append(dict(protocol=cfg["evaluation_protocol"], modality=cfg["input_modality"],
