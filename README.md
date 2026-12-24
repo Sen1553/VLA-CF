@@ -592,6 +592,10 @@ Counterfactual Action Guidance is a dual-branch, inference-time scheme that stre
 
 ### Serve a CAG Policy
 
+For π0.5 on the local LIBERO-CF Object, Spatial and OOD suites, see the
+[CAG-TF and PSG evaluation guide](eval/inference_methods.md). It covers paired
+noise, the complete local condition lists, Reach and First Pick.
+
 Set up the environments as described in [Serve a policy](#step-1-serve-a-policy).
 
 #### π0 / π0.5 (openpi)

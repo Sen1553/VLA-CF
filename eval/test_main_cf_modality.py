@@ -32,6 +32,7 @@ def load_evaluator():
         "dataclasses": dataclasses,
         "logging": logging,
         "Dict": Dict,
+        "Literal": Literal,
         "Optional": Optional,
         "InputModality": Literal["language", "vision", "vision_language"],
         "PolicyMode": Literal["normal", "cag_tf", "cag_va"],

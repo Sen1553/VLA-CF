@@ -51,8 +51,10 @@ class Args:
     # auto keeps ordinary servers unchanged. paired compares baseline and
     # guided serially on the same initial states with one guided server.
     guidance_arm: str = "auto"
-    # Replan immediately after the first positive gripper command or a stable lift.
-    guidance_stop: Literal["pick_complete", "first_close"] = "pick_complete"
+    # Pick scorer only. Defaults to pick_complete for existing scorer runs.
+    guidance_stop: Optional[Literal["pick_complete", "first_close"]] = None
+    # Check the pi05 CAG/PSG server before creating rollout files.
+    expected_method: Optional[Literal["cag_tf", "psg", "psg_g", "psg_d"]] = None
     # Optional limit on guided policy actions, excluding simulator warm-up.
     # With first_close, zero means no additional limit.
     guidance_max_steps: int = 0
@@ -199,14 +201,14 @@ def _json_metadata_default(value):
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
-def _write_outcome_summary(save_path, suite_name, task_summaries):
+def _write_outcome_summary(save_path, suite_name, task_summaries, grasp_metrics=None):
     """Persist completed episodes before exporting optional media."""
     path = pathlib.Path(save_path) / "metrics_summary.json"
     temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(
-        json.dumps(_task_metrics.summarize_run(suite_name, task_summaries), indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    summary = _task_metrics.summarize_run(suite_name, task_summaries)
+    if grasp_metrics is not None:
+        summary["grasp"] = grasp_metrics.summary()
+    temporary.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     temporary.replace(path)
 
 
@@ -276,9 +278,20 @@ def eval_libero(args: Args) -> Optional[Dict]:
     )
     online_arm = None
     online_records = []
-    if (args.guidance_arm != "auto" or args.guidance_stop != "pick_complete" or args.guidance_max_steps
-            or args.expected_guidance_strength is not None or args.expected_scorer_sha256 is not None
-            or (isinstance(server_metadata, dict) and server_metadata.get("guidance_stop"))):
+    method_settings = grasp_metrics = None
+    method_run = args.expected_method is not None or (
+        isinstance(server_metadata, dict) and "inference_method" in server_metadata
+    )
+    if not method_run and args.guidance_stop is None:
+        args = dataclasses.replace(args, guidance_stop="pick_complete")
+    if not method_run and (
+        args.guidance_arm != "auto"
+        or args.guidance_stop != "pick_complete"
+        or args.guidance_max_steps
+        or args.expected_guidance_strength is not None
+        or args.expected_scorer_sha256 is not None
+        or (isinstance(server_metadata, dict) and server_metadata.get("guidance_stop"))
+    ):
         if __package__:
             from . import online_pick_guidance as online
         else:
@@ -290,11 +303,21 @@ def eval_libero(args: Args) -> Optional[Dict]:
         task_metadata = _task_metrics.load_task_metadata(
             pathlib.Path(get_libero_path("conditions")), args.task_suite_name, conditions_db,
         )
+    if method_run:
+        if __package__:
+            from . import inference_methods as methods
+        else:
+            import inference_methods as methods
+        method_settings = methods.settings(args, server_metadata, conditions_db, task_metadata)
+        grasp_metrics = methods.GraspMetrics()
     task_metric_summaries = {}
 
     global exp_name
     stamp = datetime.now().strftime('%Y%m%d%H%M%S%f')
-    if online_arm:
+    if method_run:
+        exp_name = f"{args.task_suite_name}-{stamp}"
+        save_path = f"rollouts/{model_name}/{method_settings['tag']}/{exp_name}"
+    elif online_arm:
         group, rollout_tag = online.output_tags(args, server_metadata, online_arm)
         # Keep exported Windows paths short. The unabbreviated prompt, task
         # catalog and model metadata are still saved alongside the trajectories.
@@ -327,6 +350,7 @@ def eval_libero(args: Args) -> Optional[Dict]:
                 "args": dataclasses.asdict(args),
                 "server_metadata": server_metadata,
                 **({"online_settings": online_settings} if online_arm else {}),
+                **({"inference_settings": method_settings} if method_run else {}),
                 "model_name": model_name,
                 "policy_mode": policy_mode,
                 "input_modality": input_modality,
@@ -337,6 +361,8 @@ def eval_libero(args: Args) -> Optional[Dict]:
             default=_json_metadata_default,
         )
     logging.info("Rollout output directory: %s", save_path)
+    if method_run:
+        logging.info("Inference settings: %s", method_settings)
     if online_arm:
         logging.info("Online arm=%s strength=%s stop=%s max_guided_steps=%s", online_arm,
                      online_settings["guidance_strength"], online_settings["guidance_stop"],
@@ -346,7 +372,7 @@ def eval_libero(args: Args) -> Optional[Dict]:
     if outcome_metrics_enabled:
         with open(pathlib.Path(save_path) / "evaluation_catalog.json", "w", encoding="utf-8") as fjson:
             json.dump({"suite": args.task_suite_name, "tasks": task_metadata}, fjson, indent=2, ensure_ascii=False)
-        _write_outcome_summary(save_path, args.task_suite_name, task_metric_summaries)
+        _write_outcome_summary(save_path, args.task_suite_name, task_metric_summaries, grasp_metrics)
 
     # Load per-task custom conditions if provided
     if conditions_db is not None:
@@ -470,7 +496,11 @@ def eval_libero(args: Args) -> Optional[Dict]:
             episode_metrics = None
             action_plan = collections.deque()
             experiment = None
-            if online_arm:
+            if method_run:
+                experiment = methods.MethodEpisode(
+                    task_spec, initial_states[episode_idx], task_id, episode_idx, method_settings["policy_seed"]
+                )
+            elif online_arm:
                 experiment = online.OnlineEpisode(
                     online_arm, task_spec, initial_states[episode_idx], server_metadata.get("scene_id"),
                     guidance_stop=args.guidance_stop, guidance_max_steps=args.guidance_max_steps)
@@ -516,7 +546,9 @@ def eval_libero(args: Args) -> Optional[Dict]:
                             logging.error("Candidate goal already holds before policy actions: %s", baseline)
                             break
 
-                    if experiment and t == args.num_steps_wait:
+                    if method_run and t == args.num_steps_wait:
+                        experiment.begin(env)
+                    elif experiment and t == args.num_steps_wait:
                         experiment.begin(env, obs)
 
                     # Get preprocessed image
@@ -579,7 +611,9 @@ def eval_libero(args: Args) -> Optional[Dict]:
 
                     # Execute action in environment
                     obs, reward, done, info = env.step(action.tolist())
-                    if experiment:
+                    if method_run:
+                        experiment.after_action(t - args.num_steps_wait, obs, action[6])
+                    elif experiment:
                         experiment.after_action(t - args.num_steps_wait, obs, action[6], action_plan)
                     # Best-effort touch detection after sim step
                     try:
@@ -662,7 +696,14 @@ def eval_libero(args: Args) -> Optional[Dict]:
                     total_successes += 1
                 task_metrics.add_episode(episode_metrics)
                 task_metric_summaries[task_bddl_file] = task_metrics.summary()
-                _write_outcome_summary(save_path, args.task_suite_name, task_metric_summaries)
+                if method_run:
+                    method_record = experiment.result(episode_metrics["status"])
+                    grasp_metrics.add(task_bddl_file, method_record)
+                    logging.info(
+                        "First close=%s reach=%s first pick=%s",
+                        method_record["first_close_entity"], method_record["reach"], method_record["first_pick"],
+                    )
+                _write_outcome_summary(save_path, args.task_suite_name, task_metric_summaries, grasp_metrics)
             elif len(selected_conditions) > 0:
                 try:
                     cond_results = env.evaluate_conditions(selected_conditions)
@@ -754,7 +795,9 @@ def eval_libero(args: Args) -> Optional[Dict]:
                     episode_summary.update(episode_metrics)
                     episode_summary["touch_error"] = touch_error
                     episode_summary["raw_condition_results"] = cond_results
-                if experiment:
+                if method_run:
+                    episode_summary["inference_method"] = dict(method_record, method=method_settings["method"])
+                elif experiment:
                     record = experiment.result(task_id, episode_idx, episode_metrics)
                     episode_summary["pick_guidance"] = dict(record, queries=experiment.queries)
                     online_records.append(record)
@@ -822,6 +865,13 @@ def eval_libero(args: Args) -> Optional[Dict]:
         logging.info("-" * 50)
 
     if outcome_metrics_enabled:
+        if method_run:
+            pooled = grasp_metrics.summary()["pooled"]
+            logging.info(
+                "[%s] Reach=%s correct first pick=%s valid=%d",
+                method_settings["tag"], _format_metric_rate(pooled["reach_rate"]),
+                _format_metric_rate(pooled["correct_first_pick_rate"]), pooled["valid"],
+            )
         logging.info("Following/deviation metrics saved to %s", pathlib.Path(save_path) / "metrics_summary.json")
     elif conditions_db is None:
         logging.info(f"Total success rate: {float(total_successes) / float(total_episodes)}")
