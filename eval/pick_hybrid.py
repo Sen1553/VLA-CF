@@ -1,6 +1,6 @@
 """Route each explicit pick-vs-rival comparison before making any paid request."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 import math
 
 import numpy as np
@@ -19,11 +19,15 @@ V2_HYBRID_VERSION = "hybrid_pick_plan_v2"
 HYBRID_PLAN_VERSION = "hybrid_pick_plan_v3"
 
 
-def hybrid_config(manifest, version=HYBRID_PLAN_VERSION):
-    return routing_config(manifest["config"]["directional"]["margin_m"], version)
+def hybrid_config(manifest, version=HYBRID_PLAN_VERSION, *, early_limit=1):
+    return routing_config(manifest["config"]["directional"]["margin_m"], version, early_limit=early_limit)
 
 
-def routing_config(margin, version):
+def routing_config(margin, version, *, early_limit=1):
+    if type(early_limit) is not int or early_limit < 1:
+        raise ValueError("Expected a positive integer for --early-limit")
+    if early_limit != 1 and version != HYBRID_PLAN_VERSION:
+        raise ValueError("--early-limit requires --routing hybrid (v3)")
     # Same length tolerance as the source index. Phase is relative to each
     # episode's initial reach, so different layouts need no object radii.
     config = {"margin_m": margin, "near_ratio": 0.6}
@@ -31,6 +35,9 @@ def routing_config(margin, version):
         config.update(initial_ratio=0.95)
         if version == HYBRID_PLAN_VERSION:
             config.update(early_ratio=0.8, close_mm=CLOSE_MM)
+            # Preserve the exact configuration and cache signatures of existing 1+1 plans.
+            if early_limit != 1:
+                config["early_limit"] = early_limit
     elif version != LEGACY_HYBRID_VERSION:
         raise ValueError("Unknown hybrid plan version")
     return config
@@ -135,13 +142,13 @@ def _review_candidate(result, centers, delta, names, config):
 
 
 def route_plan(jobs, config):
-    """Select one early comparison and one unresolved later comparison per rollout."""
+    """Cap early comparisons per rollout, with one shared middle/near slot."""
     decisions = [route_comparison(job, config) for job in jobs]
     if "early_ratio" not in config:
         return decisions
     priority = {"xy_xyz_conflict": 0, "ambiguous_motion": 1,
                 "early_static_reversal": 2, "early_close": 3}
-    winners = {}
+    candidates = defaultdict(list)
     for i, (job, g) in enumerate(zip(jobs, decisions)):
         if g["route"] != "vlm" or not job.get("pilot_review_window", True):
             continue
@@ -152,9 +159,11 @@ def route_plan(jobs, config):
         # No dependence on display order, API votes, or other episodes.
         rank = (priority[g["review_reason"]], abs(g["start_gap_mm"]), int(query),
                 tuple(sorted((job["a"], job["b"]))))
-        if key not in winners or rank < winners[key][0]:
-            winners[key] = (rank, i)
-    chosen = {i for _, i in winners.values()}
+        candidates[key].append((rank, i))
+    chosen = set()
+    for (_, _, _, early), ranked in candidates.items():
+        limit = config.get("early_limit", 1) if early else 1
+        chosen.update(i for _, i in sorted(ranked)[:limit])
     for i, g in enumerate(decisions):
         if g["route"] != "vlm" or i in chosen:
             continue

@@ -256,6 +256,9 @@ aside{background:#e7f5f2;border-radius:6px;padding:5px}p{margin:6px 0}small{over
                     "跳过 {skip} 个。计划请求 {requests} 次，含已启用的对照。</p>".format(**counts))
             if "vlm_reasons" in counts:
                 phases = counts["by_phase"]
+                f.write("<p>每条轨迹最多复核 {} 个早期比较，中段和近物段合计最多 1 个。"
+                        "本次送审覆盖 {} 个不同窗口。</p>".format(
+                            plan["hybrid"].get("early_limit", 1), counts["vlm_windows"]))
                 f.write("<p>VLM 复核　早期 {} 个 · 中段 {} 个 · 近物段 {} 个</p>".format(
                     *(phases.get(k + "_vlm", 0) for k in ("early", "middle", "near"))))
                 if counts["vlm"]:
@@ -349,6 +352,8 @@ def plan_requests(args):
         raise FileExistsError("Use a new work directory or resume with label: {}".format(work))
     if args.limit_per_task < 0 or args.seed < 0:
         raise ValueError("Expected nonnegative limit and seed")
+    if args.early_limit < 1 or (args.early_limit != 1 and args.routing != "hybrid"):
+        raise ValueError("--early-limit must be positive and is configurable only for --routing hybrid")
     # A bad or missing camera must not leave a half-written plan behind.
     work.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=work.parent) as tmp:
@@ -363,6 +368,8 @@ def plan_requests(args):
     if plan["budget"].get("skip_reasons"):
         print("Skipped:", plan["budget"]["skip_reasons"])
     if "vlm_reasons" in plan["budget"]:
+        print("VLM comparisons per trajectory: up to {} early + 1 middle/near. Distinct VLM windows: {}".format(
+            plan["hybrid"].get("early_limit", 1), plan["budget"]["vlm_windows"]))
         print("VLM by phase:", {k: n for k, n in plan["budget"]["by_phase"].items() if k.endswith("_vlm")})
         print("VLM reasons:", plan["budget"]["vlm_reasons"])
     print("Review:", work / "preview.html")
@@ -404,7 +411,7 @@ def _route_and_mark(jobs, hybrid, reader, lookup, work, skipped, mark):
 def _prepare_plan(args, folder, work, final_dir):
     manifest, episodes, windows, fp = original(folder)
     version = V2_HYBRID_VERSION if args.routing == "hybrid-v2" else HYBRID_PLAN_VERSION
-    hybrid = hybrid_config(manifest, version) if args.routing != "vlm" else None
+    hybrid = hybrid_config(manifest, version, early_limit=args.early_limit) if args.routing != "vlm" else None
     targets = _targets(manifest)
     lookup = {w["window_id"]: w for w in windows}
     jobs = []

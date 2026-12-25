@@ -54,7 +54,8 @@ def _plan(work):
         raise ValueError("Invalid plan or plan version")
     if routing == "hybrid":
         config = plan["hybrid"]
-        if config != routing_config(config.get("margin_m"), plan["version"]):
+        if config != routing_config(config.get("margin_m"), plan["version"],
+                                    early_limit=config.get("early_limit", 1)):
             raise ValueError("Routing configuration disagrees with hybrid plan version")
         if [j.get("geometry") for j in plan["jobs"]] != route_plan(plan["jobs"], config):
             raise ValueError("Invalid hybrid routing decision")
@@ -343,7 +344,8 @@ def build(args):
     manifest, episodes, windows, fp = original(folder)
     if fp != plan["source_fingerprint"]:
         raise ValueError("Original V2 index changed or mismatched")
-    if "hybrid" in plan and plan["hybrid"] != hybrid_config(manifest, plan["version"]):
+    if "hybrid" in plan and plan["hybrid"] != hybrid_config(
+            manifest, plan["version"], early_limit=plan["hybrid"].get("early_limit", 1)):
         raise ValueError("Hybrid thresholds disagree with original V2 index")
     if args.replay_routing and plan["version"] != LEGACY_HYBRID_VERSION:
         raise ValueError("--replay-routing requires a completed hybrid_pick_plan_v1 plan")
@@ -444,6 +446,9 @@ def main(argv=None):
     p.add_argument("--routing", choices=("hybrid", "hybrid-v2", "vlm"), default="hybrid",
                    help="Default: early target selection and later uncertainties. hybrid-v2 reproduces v2. "
                         "vlm sends all comparisons.")
+    p.add_argument("--early-limit", type=int, default=1,
+                   help="Hybrid v3 early VLM comparisons per trajectory (default 1, use 2 for plan A). "
+                        "Middle and near share one additional comparison.")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--reverse-check", action="store_true", help="Require agreement under a second A/B order")
     p.add_argument("--start-control", action="store_true", help="Also query the start frame; diagnostic only")

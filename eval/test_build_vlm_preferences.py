@@ -110,6 +110,48 @@ class VlmTest(unittest.TestCase):
             if pair["pair_type"] == "cross_trajectory":
                 self.assertEqual(pair["sampling"]["tier"], "weak")
 
+    def test_plan_a_keeps_default_plan_and_resumes_two_early_opponents(self):
+        # A vertical approach leaves two rivals at almost equal distances from the wrist.
+        with h5py.File(self.src, "r+") as f:
+            for g in f["data"].values():
+                if g.attrs["actual_picked_object_id"] == "ketchup_1":
+                    g["label_evidence/object_positions"][:, 2, :] = [.2, .113, 0]
+                    for key in ("obs/ee_pos", "state"):
+                        g[key][5, :3] = [.2, -.12, .15]
+                        g[key][10, :3] = [.2, -.12, .05]
+        self._camera_fixture()
+        args = ("--preferences-dir", self.v2, "--mark-candidates", "--limit-per-task", 0)
+        old_work = self.work
+        old = self.stage("plan", *args)
+        self.assertNotIn("early_limit", old["hybrid"])
+        self.assertEqual(old["budget"]["requests"], 7)
+        self.work = self.root / "plan_a"
+        plan = self.stage("plan", *args, "--early-limit", 2)
+        self.assertEqual(plan["hybrid"]["early_limit"], 2)
+        self.assertEqual(plan["budget"]["requests"], 14)
+        self.assertEqual(plan["budget"]["vlm_windows"], 7)
+        self.assertEqual(vlm._plan(old_work), old)
+        self.vote.assert_not_called()
+        self.vote.return_value = {"choice": "tie", "reason": "test"}
+        self.stage("label", "--max-requests", 2)
+        self.stage("label")
+        self.assertEqual(self.vote.call_count, 14)
+        self.assertEqual(self.build()["decisions"]["tie"], 14)
+        manifest = json.loads((self.out / "manifest.json").read_text(encoding="utf8"))
+        self.assertEqual(manifest["vlm"]["hybrid"]["early_limit"], 2)
+        plan["hybrid"].pop("early_limit")
+        (self.work / "plan.json").write_text(json.dumps(plan), encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "routing decision"):
+            self.stage("label")
+        self.assertEqual(self.vote.call_count, 14)
+
+    def test_early_limit_requires_v3_and_positive_count(self):
+        for routing, limit in (("hybrid", 0), ("hybrid", -1), ("vlm", 2), ("hybrid-v2", 2)):
+            with self.subTest(routing=routing, limit=limit), self.assertRaisesRegex(ValueError, "early-limit"):
+                self.stage("plan", "--preferences-dir", self.v2, "--routing", routing, "--early-limit", limit)
+        self.assertFalse(self.work.exists())
+        self.vote.assert_not_called()
+
     def test_replay_verified_v1_keeps_original_votes_and_never_calls_api(self):
         from eval import pick_vlm_plan
         from eval.pick_hybrid import LEGACY_HYBRID_VERSION

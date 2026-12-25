@@ -50,6 +50,22 @@ class StagedTests(unittest.TestCase):
         extra = job(4, 120, 120, [10, 10, 0], episode="other_src:demo_1")
         self.assertEqual(route_plan(jobs + [extra], CFG)[-1]["route"], "vlm")
 
+    def test_two_early_comparisons_per_episode_keep_one_shared_later_slot(self):
+        config = routing_config(.002, HYBRID_PLAN_VERSION, early_limit=2)
+        # Two different rivals in the same window each consume a comparison.
+        first = job(2, 175, 175, [10, 10, 0])
+        first["start_context"]["relative_mm"]["third"] = [0, 176, 0]
+        second = dict(first, id="2b", b="third")
+        jobs = [job(1, 180, 181, [10, 0, 0]), first, second,
+                job(3, 165, 170, [10, 10, 0]), job(4, 145, 150, [10, 10, 0]),
+                job(5, 115, 115, [10, 10, 0]), job(6, 180, 181, [10, 0, 0], "src:demo_2")]
+        decisions = route_plan(jobs, config)
+        self.assertEqual([d["route"] for d in decisions],
+                         ["rule", "vlm", "vlm", "skip", "skip", "vlm", "vlm"])
+        self.assertEqual(decisions[3]["skip_reason"], "other_comparison_selected")
+        self.assertEqual(decisions, route_plan(jobs[::-1], config)[::-1])
+        self.assertEqual(route_plan(jobs, CFG)[2]["route"], "skip")
+
     def test_descent_when_horizontal_and_3d_disagree(self):
         j = job(3, 0, 0, [59.54, -1.30, -25.79])
         j["start_context"].update(relative_mm={"target": [125.7, -27.77, -252.45],
@@ -63,19 +79,23 @@ class StagedTests(unittest.TestCase):
         self.assertEqual(route_plan([job(4, 120, 120, [0, 10, 0])], CFG)[0]["route"], "skip")
 
     def test_unprojectable_first_choice_promotes_next_only(self):
-        jobs = [job(2, 160, 160, [10, 10, 0]), job(3, 165, 166, [10, 10, 0])]
         reader = Mock()
         reader.projected_points.return_value = [(10, 10), (45, 45)]
-        skipped = []
-        with tempfile.TemporaryDirectory() as tmp, patch("eval.pick_vlm_plan._load_image"), \
-                patch("eval.pick_vlm_plan._store_url", return_value="sha"), \
-                patch("eval.pick_vlm_plan.render_reference", side_effect=[MarkerError("overlap"), "ref"]):
-            result = _route_and_mark(jobs, CFG, reader, {j["window_id"]: {} for j in jobs}, Path(tmp),
-                                     skipped, True)
-        self.assertEqual([j["id"] for j in result], ["3"])
-        self.assertEqual(skipped[0]["reason"], "overlap")
-        self.assertEqual(result[0]["geometry"], route_plan(result, CFG)[0])
-        self.assertIn("reference", result[0])
+        for limit in (1, 2):
+            config = routing_config(.002, HYBRID_PLAN_VERSION, early_limit=limit)
+            jobs = [job(q, 165, 165 + q, [10, 10, 0]) for q in range(4)]
+            skipped = []
+            references = [MarkerError("overlap")] + ["ref"] * limit
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as tmp, \
+                    patch("eval.pick_vlm_plan._load_image"), \
+                    patch("eval.pick_vlm_plan._store_url", return_value="sha"), \
+                    patch("eval.pick_vlm_plan.render_reference", side_effect=references):
+                result = _route_and_mark(jobs, config, reader, {j["window_id"]: {} for j in jobs},
+                                         Path(tmp), skipped, True)
+                self.assertEqual([j["id"] for j in result], ["1", "2", "3"])
+                self.assertEqual(skipped[0]["reason"], "overlap")
+                self.assertEqual([j["geometry"] for j in result], route_plan(result, config))
+                self.assertEqual([j["id"] for j in result if "reference" in j], ["1", "2"][:limit])
 
     def test_pilot_preserves_phase_shares_without_promoting_deferred_jobs(self):
         rows = []

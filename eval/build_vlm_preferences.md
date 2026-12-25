@@ -1,6 +1,6 @@
 # 用几何规则和 VLM 分阶段标注抓取偏好
 
-从 V2 的 `windows.jsonl` 读取完整执行的 5 步窗口。默认 `--routing hybrid` 使用混合标注 v3。每条轨迹最多送审一次早期关键比较和一次中后期疑难比较。Scorer 仍然只用起始双视角、评价指令和这一窗的 5 步实际动作。使用 `--state-mode none` 训练时不输入本体状态。
+从 V2 的 `windows.jsonl` 读取完整执行的 5 步窗口。默认 `--routing hybrid` 使用混合标注 v3。每条轨迹默认最多送审一次早期关键比较和一次中后期疑难比较。方案 A 在 plan 阶段加入 `--early-limit 2`，早期最多两次，中段和近物段仍合计最多一次。Scorer 仍然只用起始双视角、评价指令和这一窗的 5 步实际动作。使用 `--state-mode none` 训练时不输入本体状态。
 
 整个流程分为 `plan`、`label`、`build` 三步。**只有 label 会将场景物体清单、两条候选指令、相对帧序号、双视角 JPEG 和启用的物体编号参考图发送至你配置的服务，可能计费。** 先核查预览和请求数。不要把 API 密钥写进代码、计划文件、终端历史或聊天。
 
@@ -17,7 +17,7 @@
 | 阶段 | 主要判断依据 | VLM 的作用 |
 |---|---|---|
 | 起步段 r ≥ 95% | 只接收方向明确的比较 | 跳过共同运动和不明确的起步 |
-| 早期 80% ≤ r < 95% | VLM 决定优先复核的比较，其他明确比较由规则处理 | 每条轨迹最多一次，覆盖规则模糊、判断冲突、距离相近或最近距离排错的关键比较 |
+| 早期 80% ≤ r < 95% | VLM 决定优先复核的比较，其他明确比较由规则处理 | 每条轨迹默认最多一次，方案 A 最多两次，覆盖规则模糊、判断冲突、距离相近或最近距离排错的关键比较 |
 | 中段 60% < r < 80% | 规则优先 | 中段和近物段合计最多一次，仅复核模糊或冲突的比较 |
 | 近物段 r ≤ 60% | 规则优先 | 与中段共享复核机会 |
 
@@ -30,6 +30,45 @@
 同优先级先选择起始距离差绝对值较小的比较，再选较早的查询。未入选的模糊或冲突比较跳过，已明确通过规则的普通早期比较可以保留。送审后只使用该次 VLM 判断，平局、看不清、换序不一致或与最终抓取冲突均不接收，不回退到原规则。每个判断只覆盖自己的窗口和对手。若 VLM 接受但三维运动不支持，训练采样仍降权。
 
 只使用结束早于首次闭爪的无接触窗口。多目标抓取、共同前缀、明显静止、未确认重试等仍按原规则排除。几何判断只看这五步，V2 的弱标注不会自动转成强标签。一个窗口可以对 j 由规则通过、对另一候选由 VLM 判断。未通过的比较不会根据其他比较或最终抓取补标。旧计划按原版本处理。若要做全 VLM 对照，在新目录执行 `plan --routing vlm`。
+
+## CF19 方案 A
+
+已有 19 个任务的 `windows_v2` 时，在采集环境的仓库根目录执行以下命令。旧的 `hybrid_v3` 保持原样。规划时按原优先级选择前两项合格的早期比较，同一窗口对两个不同候选的比较各占一个名额。编号图无效时顺延。预算中的 `vlm_windows` 是送审的不同窗口数，`requests` 是包含启用的对照在内的请求数，不含失败重试。
+
+```bash
+export RAW="$PWD/datasets/libero_cf_pick/cf19_v1"
+export V2="$RAW/windows_v2"
+export H="$RAW/hybrid_v3_e2_l1"
+export PREF="$H/combined_limited"
+
+for s in object spatial ood; do
+  python -u eval/build_vlm_preferences.py plan \
+    --preferences-dir "$V2/$s" --work-dir "$H/$s" \
+    --routing hybrid --early-limit 2 --splits train validation \
+    --limit-per-task 0 --mark-candidates --seed 7 || break
+done
+```
+
+逐套件核对请求数和预览。已完成 plan 的套件无需重跑。后续 label 和 build 从计划读取额度，继续使用同一个 H。在配置服务和密钥后执行 label，中断后重新执行该循环会复用相同计划、模型、服务下已校验的投票。
+
+```bash
+for s in object spatial ood; do
+  python -u eval/build_vlm_preferences.py label --work-dir "$H/$s" || break
+done
+```
+
+三套投票完成后再分别 build。合并时沿用 19 个任务的内部训练和验证划分。在线调参和正式测试任务留在离线标注范围外。
+
+```bash
+for s in object spatial ood; do
+  python eval/build_vlm_preferences.py build --work-dir "$H/$s" \
+    --max-cross-negatives 2 --output-dir "$H/${s}_preferences" || break
+done
+
+python -m pick_scorer.holdout \
+  --preferences-dirs "$H/object_preferences" "$H/spatial_preferences" "$H/ood_preferences" \
+  --limit-one-sided-swaps --output-dir "$PREF"
+```
 
 ## 旧计划兼容与离线重放
 
