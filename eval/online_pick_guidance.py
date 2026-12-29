@@ -190,8 +190,20 @@ class OnlineEpisode:
         self.queries = []
         self.stop = self.metric = None
         self.discarded = 0
+        self.initial_observation_sha256 = None
 
     def begin(self, env, obs):
+        # Pairing audit only, after settling, before the first policy action.
+        # Deliberately omit the prompt, object labels and simulator state.
+        fields = ("agentview_image", "robot0_eye_in_hand_image", "robot0_eef_pos",
+                  "robot0_eef_quat", "robot0_gripper_qpos")
+        if all(key in obs for key in fields):
+            digest = hashlib.sha256()
+            for key in fields:
+                value = np.ascontiguousarray(obs[key])
+                digest.update(str((key, value.shape, value.dtype.str)).encode())
+                digest.update(value.tobytes())
+            self.initial_observation_sha256 = digest.hexdigest()
         self.stop = PickStop(obs["robot0_eef_pos"][2], self.guidance_stop)
         self.metric = FirstPickMetric(env, self.target)
 
@@ -231,6 +243,7 @@ class OnlineEpisode:
             reason = "episode_end"
         return dict(
             arm=self.arm, task_id=task, init_state_id=init, split_group_id=self.group,
+            initial_observation_sha256=self.initial_observation_sha256,
             guidance_stop=self.guidance_stop,
             **({"guidance_max_steps": self.guidance_max_steps} if self.guidance_max_steps else {}),
             guided_steps=self.guided_steps, guidance_end_reason=reason,
