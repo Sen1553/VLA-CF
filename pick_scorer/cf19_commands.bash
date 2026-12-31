@@ -118,6 +118,11 @@ _cf19_rollouts() {
   _cf19_online_cmd run --split "$stage" --policy-python "$CF19_PY" --pi "$CF19_PI" --port "$CF19_PORT" "$@"
 }
 cf19_dev() { _cf19_rollouts dev "$@"; }
+s5_probe() {
+  _cf19_root || return
+  nice -n 10 "$CF19_LAB" -X faulthandler -u -m eval.cf19_s5_probe \
+    --pi "$CF19_PI" --policy-python "$CF19_PY" --port "$CF19_PORT" "$@"
+}
 cf19_select() { _cf19_online_cmd select; }
 cf19_test() { _cf19_rollouts test "$@"; }
 cf19_summary() { _cf19_online_cmd summary; }
