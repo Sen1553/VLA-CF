@@ -138,8 +138,9 @@ def _frame(group, window, alt, replay, matrix, min_angle):
 
 def _attempt(root, plan, identity, row, window, env, group, config):
     stem = _stem(row)
-    record = dict(plan=identity, window_id=row["window_id"], status="skipped", reasons=[])
-    for option in row["alternatives"]:
+    record = dict(plan=identity, window_id=row["window_id"], status="skipped", reasons=[],
+                  contact_policy=layout_replay.CONTACT_POLICY, contact_failures=[])
+    for number, option in enumerate(row["alternatives"], 1):
         try:
             result = layout_replay.replay_window(env, group, config, window, option["groups"],
                                                  targets=option["targets"], **plan["checks"])
@@ -149,6 +150,10 @@ def _attempt(root, plan, identity, row, window, env, group, config):
             if str(exc).endswith("segmentation_unavailable"):
                 raise RuntimeError("Offscreen renderer does not expose segmentation for visibility checks") from exc
             record["reasons"].append(str(exc))
+            if hasattr(exc, "detail"):
+                detail = dict(exc.detail, alternative=number, reason=str(exc))
+                print("Contact:", json.dumps(detail, allow_nan=False), flush=True)
+                record["contact_failures"].append(detail)
             continue
         relative = stem + ".npz"
         tmp = root / (stem + ".partial")
@@ -157,6 +162,12 @@ def _attempt(root, plan, identity, row, window, env, group, config):
         os.replace(str(tmp), str(root / relative))
         record.update(status="complete", frame=relative, sha256=file_sha256(root / relative),
                       alternative=option, diagnostics=result["diagnostics"])
+        for branch, metrics in result["diagnostics"].items():
+            peak = max(((depth, step, name) for step, depths in enumerate(metrics.get("warmup_depths_m", []))
+                        for name, depth in depths.items()), default=None)
+            if peak and peak[0] > layout_replay._PENETRATION_M:
+                print("{} warmup step={} {} peak={:.3f} mm, settled checks passed".format(
+                    branch, peak[1], peak[2], peak[0] * 1000), flush=True)
         break
     calibration._save(root / (stem + ".json"), record)
     return record
@@ -172,10 +183,17 @@ def replay(args):
     if args.limit < 0:
         raise ValueError("--limit counts new windows and must be nonnegative")
     identity = calibration._digest(spec)
-    pending = [r for r, done in cases(root, spec) if done is None and
-               (not args.suite or calibration._suite(r["task_key"]) == args.suite)]
+    pending = []
+    for row, receipt in cases(root, spec):
+        if args.suite and calibration._suite(row["task_key"]) != args.suite:
+            continue
+        if args.retry_skipped:
+            if receipt is not None and receipt["status"] == "skipped":
+                pending.append(row)
+        elif receipt is None:
+            pending.append(row)
     todo = pending[:args.limit or None]
-    print("Pending", len(pending), "running", len(todo), flush=True)
+    print("Retry skipped" if args.retry_skipped else "Pending", len(pending), "running", len(todo), flush=True)
     (root / "cases").mkdir(exist_ok=True)
     counts = Counter()
     for sid, selected in groupby(todo, key=lambda row: row["source_id"]):
@@ -231,7 +249,9 @@ def main(argv=None):
     p.add_argument("--min-visible-pixels", type=int, default=16)
     p.set_defaults(func=plan)
     q = commands.add_parser("replay")
-    q.add_argument("--limit", type=int, default=0, help="New windows, zero runs all pending")
+    q.add_argument("--limit", type=int, default=0, help="Maximum windows to process, zero runs the selection")
+    q.add_argument("--retry-skipped", action="store_true",
+                   help="Only retry existing skipped windows. Keep complete and pending windows untouched.")
     q.add_argument("--suite", choices=calibration.SUITES)
     q.set_defaults(func=replay)
     s = commands.add_parser("summary")

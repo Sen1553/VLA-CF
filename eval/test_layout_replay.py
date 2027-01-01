@@ -119,6 +119,20 @@ class Env:
             eef[1] += .000006 if self.swap else -.000006
         if self.swap and self.t == -1 and self.fault == "penetration":
             contacts[0].dist = -.01
+        if self.fault in ("transient", "deeper", "late", "persistent") and (
+                self.t == -2 or (self.fault == "persistent" and self.t == 0)
+                or (self.fault == "late" and self.swap and self.t == -1)):
+            # Geom 1 is the same box before/after the exchange. Its support
+            # moves from table to cabinet. Preserve the surface point.
+            depth = .012 if self.swap and self.fault == "deeper" else .009
+            contacts[1 if self.swap else 0] = _contact(5 if self.swap else 0, 1,
+                                                       (.2 if self.swap else 0.) - depth / 2, dist=-depth)
+        if self.t == -2 and self.fault == "early_robot":
+            contacts.append(_contact(1, 7, dist=-.012))
+        if self.t == -2 and self.fault == "early_stack":
+            contacts[-1].dist = -.01
+        if self.t == -2 and self.fault == "nan":
+            contacts[0].dist = np.nan
         if self.swap and self.t == 9:
             if self.fault == "stack":
                 contacts.pop()
@@ -213,6 +227,26 @@ class TestLayoutReplay(unittest.TestCase):
                               ("unchanged", "unchanged_image")):
             with self.subTest(fault=fault), self.assertRaisesRegex(replay.ReplayMismatch, "^swap_" + reason + "$"):
                 self.run_window(fault)
+
+    def test_paired_warmup_uses_same_body_and_step_only(self):
+        result = self.run_window("transient")
+        for branch in ("original", "swap"):
+            self.assertEqual(result["diagnostics"][branch]["warmup_depths_m"][0]["box"], .009)
+        for fault, reason, stage, step in (
+                ("persistent", "original_penetration", "policy", 0),
+                ("deeper", "swap_penetration", "warmup", 0),
+                ("late", "swap_penetration", "warmup", 1),
+                ("penetration", "swap_penetration", "warmup", 1),
+                ("early_robot", "original_unexpected_contact", "warmup", 0),
+                ("early_stack", "original_penetration", "warmup", 0),
+                ("nan", "original_penetration", "warmup", 0)):
+            with self.subTest(fault=fault):
+                with self.assertRaisesRegex(replay.ReplayMismatch, "^" + reason + "$") as error:
+                    self.run_window(fault)
+                detail = error.exception.detail
+                self.assertEqual((detail["stage"], detail["step"]), (stage, step))
+                self.assertIn("box" if fault != "penetration" else "can", detail["bodies"])
+                json.dumps(detail, allow_nan=False)
 
     def test_original_audited_before_swap(self):
         for fault, reason in (("baseline", "baseline_mismatch"), ("hidden_original", "insufficient_visibility")):

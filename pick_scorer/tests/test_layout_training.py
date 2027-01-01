@@ -70,7 +70,21 @@ class LayoutTrainingTest(unittest.TestCase):
             self.assertEqual(len(spec["rows"]), 2)
             with patch.object(aug.player, "_make_env", side_effect=f.factory), \
                     patch.object(aug.layout_replay, "replay_window", side_effect=replay) as sim:
-                aug.main(["replay", *work, "--limit", "1"])
+                with patch.object(aug.layout_replay, "replay_window",
+                                  side_effect=aug.player.ReplayMismatch("original_penetration")):
+                    aug.main(["replay", *work, "--limit", "1"])
+                first, second = list(aug.cases(root, spec))
+                self.assertEqual(first[1]["status"], "skipped")
+                self.assertIsNone(second[1])
+                # Recreate the original format with no contact policy metadata.
+                old = {k: v for k, v in first[1].items() if k not in ("contact_policy", "contact_failures")}
+                aug.calibration._save(root / (aug._stem(first[0]) + ".json"), old)
+                aug.main(["replay", *work, "--retry-skipped"])
+                aug.main(["replay", *work, "--retry-skipped"])
+                first, second = list(aug.cases(root, spec))
+                self.assertEqual(first[1]["status"], "complete")
+                self.assertIsNone(second[1])
+                self.assertEqual(sim.call_count, 1)
                 with self.assertRaisesRegex(ValueError, "Pending layout"):
                     layout_features.export(root, f.pref, main, f.root, out)
                 aug.main(["replay", *work])

@@ -13,6 +13,9 @@ import numpy as np
 from eval.collect_pick_data import Args, DUMMY_ACTION, SimulatorReader, _controller_config_json
 from eval.replay_pick_guidance import ReplayMismatch, _recording
 
+CONTACT_POLICY = "paired_support_warmup_v2"
+_PENETRATION_M = .003
+
 
 def _reader(env, config):
     # Keep renderer, policy and LIBERO imports out of offline planning and tests.
@@ -47,13 +50,14 @@ def _geom_owners(env):
     return {i: by_id[body] for i, body in enumerate(welded) if body in by_id}
 
 
-def _contacts(env, owners, groups, settled, expected):
-    """Require stack links and upward support on the original site's static geoms."""
+def _contacts(env, owners, groups, expected, *, step, warmup=False, reference=None):
+    """Check contacts, pairing only transient warmup support depths across resets."""
     model, data = env.sim.model, env.sim.data
     sites = {stack[0]: [] for stack in groups}
     moved = {name for stack in groups for name in stack}
     links = {(lower, upper) for stack in groups for lower, upper in zip(stack, stack[1:])}
     touching = set()
+    depths = {}
     for i in range(data.ncon):
         c = data.contact[i]
         a, b = owners.get(c.geom1), owners.get(c.geom2)
@@ -67,15 +71,26 @@ def _contacts(env, owners, groups, settled, expected):
                 if model.body_weldid[model.geom_bodyid[other]] != 0:
                     raise ReplayMismatch("unexpected_contact")
             continue
-        if not np.isfinite(c.dist) or c.dist < -.003:
-            raise ReplayMismatch("penetration")
+        def reject(reason, limit=None):
+            error = ReplayMismatch(reason)
+            error.detail = dict(stage="warmup" if warmup else "policy", step=step,
+                                bodies=[a or "static/robot", b or "static/robot"],
+                                geoms=[int(c.geom1), int(c.geom2)],
+                                distance_mm=float(c.dist * 1000) if np.isfinite(c.dist) else None,
+                                limit_mm=None if limit is None else limit * 1000)
+            raise error
+
+        if not np.isfinite(c.dist):
+            reject("penetration")
         if a and b:
+            if c.dist < -_PENETRATION_M:
+                reject("penetration", _PENETRATION_M)
             if (a, b) in links:
                 link, nz = (a, b), c.frame[2]
             elif (b, a) in links:
                 link, nz = (b, a), -c.frame[2]
             else:
-                raise ReplayMismatch("unexpected_contact")
+                reject("unexpected_contact")
             # A bowl may also touch a side wall. Require at least one
             # contact with an upward component from the lower object.
             if c.dist <= .001 and nz > 0:
@@ -83,21 +98,33 @@ def _contacts(env, owners, groups, settled, expected):
             continue
         name, other = (a, c.geom2) if a else (b, c.geom1)
         if name not in sites or model.body_weldid[model.geom_bodyid[other]] != 0:
-            raise ReplayMismatch("unexpected_contact")
+            reject("unexpected_contact")
         # MuJoCo normal points from geom1 to geom2. The contact position is
         # halfway between the surfaces, so remove half the signed separation.
         nz = float(c.frame[2]) * (-1 if a else 1)
         z = float(c.pos[2]) - nz * c.dist / 2
         if not np.isfinite([nz, z]).all() or nz < .95:
-            raise ReplayMismatch("nonhorizontal_support")
+            reject("nonhorizontal_support")
+        # LIBERO resets can start with a body inside its support. Collection
+        # steps through this transient before recording observation zero.
+        # Only allow a swapped transient already seen for this very body at
+        # this warmup step. No relaxation for stacks, robots or policy steps.
+        depth = max(0., -float(c.dist))
+        if warmup:
+            depths[name] = max(depths.get(name, 0.), depth)
+        limit = _PENETRATION_M
+        if warmup and reference is not None:
+            limit = max(limit, reference.get(name, 0.) + 1e-5)
+        if depth > limit and (not warmup or reference is not None):
+            reject("penetration", limit)
         if expected is not None:
             geoms, height = expected[name]
             if other not in geoms or abs(z - height) > .003:
-                raise ReplayMismatch("wrong_support")
+                reject("wrong_support")
         if c.dist <= .001:
             sites[name].append((int(other), z))
-    if not settled:
-        return
+    if warmup:
+        return depths
     if touching != links:
         raise ReplayMismatch("stack_contact_lost")
     supports = {}
@@ -140,7 +167,7 @@ def _visibility(env, owners, targets, size, minimum):
     return counts
 
 
-def _reset(env, group, config, data, groups, shifts, expected):
+def _reset(env, group, config, data, groups, shifts, expected, reference):
     env.seed(int(group.attrs["env_seed"]))
     env.reset()
     if (env.env.control_freq != group.attrs["control_freq"]
@@ -153,12 +180,14 @@ def _reset(env, group, config, data, groups, shifts, expected):
     if not np.array_equal(initial, env.get_sim_state()):
         raise ReplayMismatch("initial_state_mismatch")
     owners = _geom_owners(env)
-    for _ in range(config["num_steps_wait"]):
-        _contacts(env, owners, groups, False, expected)
+    warmup = []
+    for step in range(config["num_steps_wait"]):
+        warmup.append(_contacts(env, owners, groups, expected, step=step, warmup=True,
+                                 reference=None if reference is None else reference[step]))
         obs, _, done, _ = env.step(DUMMY_ACTION)
         if done:
             raise ReplayMismatch("terminated_during_warmup")
-    return obs, owners
+    return obs, owners, warmup
 
 
 def _check_frame(frame, group, start, original_image, atol, rgb_mae):
@@ -210,10 +239,13 @@ def replay_window(env, group, config, window, groups, *, targets=(), atol=1e-5, 
     original_eef = np.empty_like(data["eef"], dtype=float)
     shifts, expected, original_image = {}, None, None
     diagnostics = {}
+    reference = None
     for branch in ("original", "swap"):
         swapped = branch == "swap"
         try:
-            obs, owners = _reset(env, group, config, data, groups, shifts, expected)
+            obs, owners, warmup = _reset(env, group, config, data, groups, shifts, expected, reference)
+            if not swapped:
+                reference = warmup
             reader = _reader(env, config)
             ids = [env.env.obj_body_id[name] for name in names]
             offset = np.array([shifts.get(name, np.zeros(3)) for name in moved])
@@ -243,7 +275,7 @@ def replay_window(env, group, config, window, groups, *, targets=(), atol=1e-5, 
                 max_eef = max(max_eef, float(np.linalg.norm(error)), float(np.linalg.norm(pair_error)))
                 if max_eef > atol:
                     raise ReplayMismatch("eef_divergence")
-                supports = _contacts(env, owners, groups, True, expected)
+                supports = _contacts(env, owners, groups, expected, step=t)
                 if not t and not swapped:
                     settled_xyz = xyz.copy()
                     settled_quats = quats.copy()
@@ -270,13 +302,17 @@ def replay_window(env, group, config, window, groups, *, targets=(), atol=1e-5, 
                         original_goals = goals
                         original_image = frame["image"]
             diagnostics[branch] = dict(visible_pixels=pixels, max_motion_m=max_motion, max_rotation_deg=max_rotation,
+                                       warmup_depths_m=warmup,
                                        max_eef_error_m=max_eef, max_eef_xy_error_m=max_xy, layout_error_m=layout_error,
                                        endpoint_xy_error_m=xy_error, rgb_mae_vs_source=errors,
                                        support_z_m={name: h for name, (_, h) in expected.items()})
             if not swapped:
                 shifts, expected = _exchange(groups, dict(zip(names, settled_xyz)), expected)
         except ReplayMismatch as exc:
-            raise ReplayMismatch(branch + "_" + str(exc)) from exc
+            error = ReplayMismatch(branch + "_" + str(exc))
+            if hasattr(exc, "detail"):
+                error.detail = dict(exc.detail, branch=branch)
+            raise error from exc
     return dict(image=frame["image"], wrist_image=frame["wrist_image"], state=frame["state"], actions=actions,
                 start_eef=frame["obs/ee_pos"], endpoint=eef.copy(), original_goals=original_goals, goals=goals,
                 object_names=names, diagnostics=diagnostics)

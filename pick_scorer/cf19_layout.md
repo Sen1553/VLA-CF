@@ -31,6 +31,17 @@ layout_summary pilot
 
 确认仿真、图像和坐标正常后跑完试验。
 
+如果之前遇到 `original_penetration`，更新代码后可执行下列命令，仅重试已经跳过的窗口。它保留原 plan.json 和已成功的结果，未处理窗口不参与本次重试。新的结果会替换重试窗口的旧记录。不要重新执行 plan。
+
+```bash
+layout_replay pilot --retry-skipped --limit 3
+layout_summary pilot
+```
+
+采集器在预热完成后才开始记录。预热阶段允许物体与静态支撑面复现原始初态自带的短暂穿透，交换后按同一物体、同一预热步核对深度。预热结束后从第 0 步起继续执行 3 mm 穿透限制。失败时查看 Contact 行中的 branch、stage、step、bodies 和 distance_mm。负的 distance_mm 表示接触穿透。常规续跑仍会跳过之前已处理的窗口。
+
+试运行正常后继续。
+
 ```bash
 layout_replay pilot
 layout_summary pilot --preview-per-task 10
