@@ -88,6 +88,27 @@ s5_probe --n 5
 
 查看终端末尾的 Following 表和配对成功增减。按任务等权看 `task_mean`，按来源场景等权看 `scene_mean`。报告保存在 `outputs/pick_scorer/cf19_v1_e2_l1/probe_s5_h0_seed7/online/reports/n05/` 等目录。此实验不改写原来的 `selection.json`，也不会启动正式测试。
 
+### Object02 的 Full 版本与引导维度消融
+
+在已完成 `cf19_dev`、`cf19_select` 和 `s5_probe --n 50` 的 Ubuntu 仓库根目录运行。端口 8019 保持空闲，脚本按组启动并关闭 π0.5 服务。该验证只用开发任务 Object02，不会更改正式测试的锁定参数。
+
+```bash
+source pick_scorer/cf19_commands.bash
+object02_axes --n 50 --dry-run
+object02_axes --n 5
+object02_axes --n 50
+```
+
+默认补跑 CF19 Full + XYZ 和 Hybrid V3 Full + XY。两组都使用强度 5、整体单位范数、10 步去噪的后半程、每次前 5 步动作、首次闭爪后停止、无额外步数上限、种子 7。`--n` 为每组从 0 开始的累计初态数，取 5 的倍数。每 5 条记录一次进度，保留原始 rollouts，重复命令只补未提交批次。
+
+基线和 CF19 Full + XY 读取已有的逐批记录。旧版 XYZ 默认从 `rollouts/pi05/xyz_unit_s5_t0.5_n10_k5_seed7_close/object02-guided-i000-049-20261221211635045484/` 核验。移动过的完整日志可用 `--legacy-dir` 指定。历史记录缺少起始画面哈希时，报告会提示只能核对初态分组、指令和随机键等字段。缺少历史记录时会先汇总可用组。若需四组都核验画面，或历史记录未通过校验，执行下列命令，已完成的两组仍可复用。
+
+```bash
+object02_axes --n 50 --rerun-old-xyz
+```
+
+全量结果位于 `outputs/pick_scorer/cf19_v1_e2_l1/object02_full_axes_s5_seed7/reports/n50/`。历史记录、缺少历史记录和重新实测分别写入 `archive/`、`missing/` 和 `repeated/`。使用相同命令追加 `--summary-only` 可重新核验、汇总。查看 `summary.json` 中首次抓对率、Following、未抓起比例和配对得失。维度效应为同一模型的 XYZ 减 XY，交互项为 CF19 维度效应减 V3 维度效应。`paired.csv` 逐初态记录实际抓起的物体、首次闭爪步数（从 1 开始）和执行第 30 步后的末端高度（毫米）。两版 Full 的差异包括训练数据及训练过程，不能单独归因于数据量。
+
 ## 3. 十六个正式测试任务
 
 在锁定参数后运行。不要再据测试结果选参数、换模型或调整筛选规则。

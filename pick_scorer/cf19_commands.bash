@@ -123,6 +123,11 @@ s5_probe() {
   nice -n 10 "$CF19_LAB" -X faulthandler -u -m eval.cf19_s5_probe \
     --pi "$CF19_PI" --policy-python "$CF19_PY" --port "$CF19_PORT" "$@"
 }
+object02_axes() {
+  _cf19_root || return
+  nice -n 10 "$CF19_LAB" -X faulthandler -u -m eval.object02_axes \
+    --pi "$CF19_PI" --policy-python "$CF19_PY" --port "$CF19_PORT" "$@"
+}
 cf19_select() { _cf19_online_cmd select; }
 cf19_test() { _cf19_rollouts test "$@"; }
 cf19_summary() { _cf19_online_cmd summary; }

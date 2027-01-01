@@ -156,7 +156,7 @@ def schedule(plan, stage, choices, pilot=False):
                                    count=min(50 - start, plan["batch_size"]))
 
 
-def _read_episode(traj, job, spec, directory):
+def _read_episode(traj, job, spec, directory, *, legacy=False, motion=False):
     from eval.collect_pick_data import guidance_query_key
     log, steps = traj["pick_guidance"], traj["steps"]
     q = log["queries"]
@@ -169,10 +169,18 @@ def _read_episode(traj, job, spec, directory):
             or log["requested_object"] != spec["target"] or traj["sent_prompt"] != spec["prompt"]
             or traj["following"]["condition"] != spec["spec"]["following_condition"]
             or traj["following"]["success"] != log["following_success"]
-            or (valid and (not steps or not q or not log.get("initial_observation_sha256")))
+            or (valid and (not steps or not q or (not legacy and not log.get("initial_observation_sha256"))))
             or (not valid and (steps or q))):
         raise ValueError("Unexpected prompt, episode or missing observation hash: " + str(directory))
     if valid:
+        if legacy and "guided_steps" not in log:
+            # December first-close logs predate the counter. Reconstruct it
+            # from the recorded close and verify the full query schedule below.
+            stop = log["stop_step"]
+            guided = stop + 1 if stop is not None else len(steps)
+            reason = "first_close" if stop is not None else "episode_end"
+            log = dict(log, guided_steps=guided if arm == "guided" else 0,
+                       guidance_end_reason=reason if arm == "guided" else "baseline")
         check_first_close(log, steps, job["cap"])
         if any(x["guidance_query_key"] != guidance_query_key(group, 0, x["step"]) for x in q):
             raise ValueError("Unexpected noise key")
@@ -181,24 +189,33 @@ def _read_episode(traj, job, spec, directory):
         if (expected and log["first_pick"] != expected) or (
                 not expected and log["first_pick"] not in ("no_pick", "ambiguous")):
             raise ValueError("Inconsistent first pick")
-    return dict(arm=job["arm"], task=job["task"], init=log["init_state_id"], scene=spec["scene"],
+    row = dict(arm=job["arm"], task=job["task"], init=log["init_state_id"], scene=spec["scene"],
                 group=group, observation=log.get("initial_observation_sha256"), key=q[0]["guidance_query_key"] if q else None,
                 prompt=traj["sent_prompt"], target=log["requested_object"], status=log["status"],
                 pick=log["first_pick"], success=log["following_success"], touch=traj["following"]["touched"],
                 guided_steps=log["guided_steps"], first_xy=[step["action"][:2] for step in steps[:5]],
                 picked=log["picked_object"], directory=str(directory))
+    if motion:
+        stop = log.get("stop_step")
+        row.update(close_step=stop + 1 if stop is not None else None,
+                   z30_mm=1000 * steps[29]["eef_pos"][2] if len(steps) >= 30 else None)
+    return row
 
 
-def verify_batch(directory, plan, job):
+def verify_batch(directory, plan, job, *, legacy=False, motion=False):
     cfg = read_json(directory / "run_config.json")
     args = cfg["args"]
+    if legacy:
+        args = dict(args)
+        args.setdefault("guidance_max_steps", 0)
     spec = plan["tasks"][job["task"]]
     mode = "baseline" if job["arm"] == "baseline" else "guided"
     expected = dict(task_suite_name=spec["suite"], starting_task_id=spec["tid"], num_tasks=1,
                     init_state_start=job["start"], num_trials_per_task=job["count"], replan_steps=5,
                     guidance_arm=mode, guidance_stop="first_close", guidance_max_steps=job["cap"],
                     seed=plan["seed"], num_steps_wait=10, resize_size=224, use_custom_conditions=True)
-    settings = dict(guidance="direct_xy", guidance_axes="xy", guidance_normalization="unit",
+    axes = job.get("axes", "xy")
+    settings = dict(guidance="direct_" + axes, guidance_axes=axes, guidance_normalization="unit",
                     guidance_strength=job["strength"], guidance_max_time=.5, guidance_rng="per_query_v1",
                     scorer_state_mode="none", scorer_sha256=plan["models"][job["model"]]["sha"],
                     seed=plan["seed"], sampling_num_steps=10)
@@ -208,7 +225,7 @@ def verify_batch(directory, plan, job):
             or server["training_config"] != "pi05_libero" or cfg["input_modality"] != "vision_language"
             or cfg["evaluation_protocol"] != PROTOCOL):
         raise ValueError("Wrong experiment configuration in " + str(directory))
-    rows = [_read_episode(read_json(p), job, spec, directory)
+    rows = [_read_episode(read_json(p), job, spec, directory, legacy=legacy, motion=motion)
             for p in sorted((directory / "trajectories").glob("*.json"))]
     if (sorted(r["init"] for r in rows) != list(range(job["start"], job["start"] + job["count"]))
             or len({r["group"] for r in rows}) != len(rows)):
@@ -217,9 +234,12 @@ def verify_batch(directory, plan, job):
 
 
 def server_args(py, pi, plan, job, port):
+    prefs = plan["preferences_dir"]
     return [str(py), "-u", "-m", "pick_scorer.serve_guided", "--checkpoint-dir", str(pi),
-            "--checkpoint", plan["models"][job["model"]]["path"], "--preferences-dir", plan["preferences_dir"],
-            "--axes", "xy", "--normalization", "unit", "--max-time", "0.5", "--strength", str(job["strength"]),
+            "--checkpoint", plan["models"][job["model"]]["path"],
+            *(["--preferences-dir", prefs] if prefs is not None else []),
+            "--axes", job.get("axes", "xy"), "--normalization", "unit", "--max-time", "0.5",
+            "--strength", str(job["strength"]),
             "--seed", str(plan["seed"]), "--host", "127.0.0.1", "--port", str(port)]
 
 
@@ -286,7 +306,8 @@ def read_batch(root, stage, plan, job, verify=False):
     signed = batch.pop("digest")
     if (batch["job"] != job or batch["plan"] != digest(plan) or digest(batch) != signed):
         raise ValueError("Mismatched or damaged batch: " + str(path))
-    if verify and verify_batch(Path(batch["directory"]), plan, job) != batch["rows"]:
+    if verify and verify_batch(Path(batch["directory"]), plan, job,
+                               motion=job.get("motion", False)) != batch["rows"]:
         raise ValueError("Batch differs from saved logs: " + str(path))
     return batch["rows"]
 
@@ -388,6 +409,16 @@ def run(args):
             j = next(group)
             print(" ".join(client_args(plan, j, args.port, tag + "_" + j["model"])))
         return
+    if (preference_fingerprint(plan["preferences_dir"]) != plan["fingerprint"]
+            or any(file_sha256(m["path"]) != m["sha"] for m in plan["models"].values())):
+        raise ValueError("Check preferences and frozen scorer identities")
+    execute_batches(args, plan, todo, tag, stage,
+                    lambda job, path: record_batch(root, stage, plan, job, path))
+
+
+def execute_batches(args, plan, todo, tag, stage, commit):
+    """Run one local server per model/strength/axes block and one client per batch."""
+    from itertools import groupby
     import yaml
     config = Path(os.environ["LIBERO_CONFIG_PATH"]) / "config.yaml"
     paths = yaml.safe_load(config.read_text(encoding="utf-8"))
@@ -395,13 +426,11 @@ def run(args):
                         ("assets", "assets"), ("conditions", "conditions")):
         if Path(paths[key]).resolve() != (LIB / folder).resolve():
             raise ValueError(f"Wrong LIBERO {key} in {config}")
-    if (not (args.pi / "params").is_dir() or not args.policy_python.is_file()
-            or preference_fingerprint(plan["preferences_dir"]) != plan["fingerprint"]
-            or any(file_sha256(m["path"]) != m["sha"] for m in plan["models"].values())):
-        raise ValueError("Check policy/cache location, preferences and frozen scorer identities")
+    if not (args.pi / "params").is_dir() or not args.policy_python.is_file():
+        raise ValueError("Check policy checkpoint and policy Python location")
     from eval.collect_pick_data import _check_linux_host
     done = 0
-    for (model, _), group in groupby(todo, key=lambda j: (j["model"], j["strength"])):
+    for (model, _, _), group in groupby(todo, key=lambda j: (j["model"], j["strength"], j.get("axes", "xy"))):
         batch = list(group)
         name = tag + "_" + model
         parent = Path("rollouts") / name
@@ -422,7 +451,7 @@ def run(args):
                     created = set(parent.glob(pattern)) - old
                     if len(created) != 1:
                         raise ValueError("Expected one new run directory matching " + pattern)
-                    record_batch(root, stage, plan, job, created.pop())
+                    commit(job, created.pop())
                 except Exception:
                     print("Uncommitted batch:", desc, "Resume using the same command.", flush=True)
                     raise
