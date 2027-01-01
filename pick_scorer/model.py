@@ -161,18 +161,52 @@ def score_alignment(params, config, normalization, batch, gradient_eps=1e-6):
     return values, cosine, jnp.sqrt(squared), unit
 
 
-def joint_loss(params, config, normalization, batch, score_penalty, gradient_weight, gradient_eps):
-    """Original preference objective plus alignment on valid prompt/window rows."""
-    values, cosines, _, _ = score_alignment(params, config, normalization, batch, gradient_eps)
+def alignment_loss(cosines, unit, batch, weights, distractor_rho=None):
+    """Average valid rows, optionally emphasizing the strongest margin violation."""
+    valid = batch["gradient_mask"] == 1
+    count = jnp.sum(valid.astype(cosines.dtype))
+    denominator = jnp.maximum(count, 1.)
+    per_row = 1. - cosines
+    if distractor_rho is not None:
+        if "gradient_distractors" not in batch or "gradient_distractor_mask" not in batch:
+            raise ValueError("Relative supervision requires distractor directions and masks")
+        rivals = batch["gradient_distractors"]
+        mask = batch["gradient_distractor_mask"]
+        if (rivals.ndim != 4 or rivals.shape[:2] != mask.shape or rivals.shape[0] != unit.shape[0]
+                or rivals.shape[2:] != unit.shape[1:]):
+            raise ValueError("Expected gradient_distractors [N,K,horizon,axes] and gradient_distractor_mask [N,K]")
+        active = valid[:, None] & (mask == 1)
+        rivals = jnp.where(active[..., None, None], rivals, 0.)
+        target = jnp.where(valid[:, None, None], batch["gradient_target"], 0.)
+        similarity = jnp.clip(jnp.sum(rivals * target[:, None], axis=(2, 3)), -1., 1.)
+        rival_cosines = jnp.clip(jnp.sum(rivals * unit[:, None], axis=(2, 3)), -1., 1.)
+        violation = jax.nn.relu(distractor_rho * (1. - similarity) + rival_cosines - cosines[:, None])
+        # Both cosines stay in the gradient graph. Empty rows retain the absolute loss.
+        hardest = jnp.max(jnp.where(active, violation, 0.), axis=1, initial=0.)
+        per_row = per_row * (1. + hardest)
+    loss = jnp.sum(valid * weights * per_row) / denominator
+    return loss, count, jnp.sum(valid * cosines) / denominator
+
+
+def joint_loss(params, config, normalization, batch, score_penalty, gradient_weight, gradient_eps,
+               distractor_rho=None):
+    """Keep preference scores on original pairs and mix only gradient supervision."""
+    values, cosines, _, unit = score_alignment(params, config, normalization, batch, gradient_eps)
     weights = batch["pair_weight"]
     preference = _paired_loss(values, weights, score_penalty)
     # pair_batch places all positives first, followed by all negatives.
-    valid = (batch["gradient_mask"] == 1).astype(cosines.dtype)
-    count = jnp.sum(valid)
-    denominator = jnp.maximum(count, 1.)
-    alignment = jnp.sum(valid * jnp.concatenate([weights, weights]) * (1. - cosines)) / denominator
-    aux = dict(preference_loss=preference, gradient_loss=alignment, gradient_count=count,
-               gradient_cosine=jnp.sum(valid * cosines) / denominator)
+    alignment, count, mean = alignment_loss(cosines, unit, batch, jnp.concatenate([weights, weights]),
+                                           distractor_rho)
+    aux = dict(preference_loss=preference, gradient_count=count, gradient_cosine=mean)
+    if "layout" in batch:
+        layout = batch["layout"]
+        _, cosines, _, unit = score_alignment(params, config, normalization, layout, gradient_eps)
+        layout_loss, _, layout_mean = alignment_loss(cosines, unit, layout, jnp.ones_like(cosines),
+                                                     distractor_rho)
+        fraction = batch["layout_fraction"]
+        alignment = (1. - fraction) * alignment + fraction * layout_loss
+        aux.update(layout_loss=layout_loss, layout_cosine=layout_mean)
+    aux["gradient_loss"] = alignment
     return preference + gradient_weight * alignment, aux
 
 

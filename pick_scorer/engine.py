@@ -26,16 +26,19 @@ def _check_alignment(config, gradient_eps):
 
 
 def make_train_step(config, normalization, learning_rate=1e-4, weight_decay=1e-4,
-                    grad_clip=1.0, score_penalty=0.001, *, gradient_weight=0., gradient_eps=1e-6):
+                    grad_clip=1.0, score_penalty=0.001, *, gradient_weight=0., gradient_eps=1e-6,
+                    distractor_rho=None):
     if not math.isfinite(gradient_weight) or gradient_weight < 0:
         raise ValueError("gradient_weight must be finite and nonnegative")
     if gradient_weight:
         _check_alignment(config, gradient_eps)
+    if distractor_rho is not None and (not gradient_weight or not 0 <= distractor_rho <= 1):
+        raise ValueError("Distractor alignment requires positive gradient_weight and rho in [0,1]")
 
     def step(params, optimizer, batch):
         if gradient_weight:
             (loss, aux), grads = jax.value_and_grad(joint_loss, has_aux=True)(
-                params, config, normalization, batch, score_penalty, gradient_weight, gradient_eps)
+                params, config, normalization, batch, score_penalty, gradient_weight, gradient_eps, distractor_rho)
         else:
             loss, grads = jax.value_and_grad(preference_loss)(params, config, normalization, batch, score_penalty)
         norm = jnp.sqrt(sum(jnp.sum(value ** 2) for value in jax.tree_util.tree_leaves(grads)))

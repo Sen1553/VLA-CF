@@ -46,6 +46,10 @@ class Args:
     gradient_weight: float = 0.
     gradient_eps: float = 1e-6
     selection: str = "preference"
+    distractor_rho: float | None = None
+    layout_features: Path | None = None
+    layout_groups: int = 1
+    layout_fraction: float = 0.25
 
 
 def _validation_warnings(train_index, validation_index):
@@ -90,6 +94,11 @@ def train(args):
         raise ValueError("Use --gradient-labels together with a positive --gradient-weight")
     if args.gradient_weight and args.action_mode != "full":
         raise ValueError("Gradient alignment requires --action-mode full")
+    if args.distractor_rho is not None and (not args.gradient_weight or not 0 <= args.distractor_rho <= 1):
+        raise ValueError("--distractor-rho requires gradient supervision and a value in [0,1]")
+    if args.layout_features is not None and (not args.gradient_weight or args.layout_groups < 1
+                                             or not 0 < args.layout_fraction < 1 or args.state_mode != "none"):
+        raise ValueError("Layouts need gradient supervision, --state-mode none, groups >=1 and fraction in (0,1)")
     if args.selection not in ("preference", "joint") or (args.selection == "joint" and not args.gradient_weight):
         raise ValueError("--selection joint requires gradient supervision")
     output = Path(args.output_dir)
@@ -120,15 +129,25 @@ def train(args):
         "batch_size", "learning_rate", "weight_decay", "grad_clip", "score_penalty", "seed")}
     settings["steps_per_epoch"] = steps
     labels = None
+    layouts = None
     selection = "validation macro_type_target_accuracy; macro_type_target_loss breaks ties"
     if args.gradient_weight:
         _check_alignment(config, args.gradient_eps)
-        labels = GradientLabels(args.gradient_labels, cache)
+        labels = GradientLabels(args.gradient_labels, cache, include_distractors=args.distractor_rho is not None)
         coverage = {index.split: labels.require_index(index, cache) for index in (train_index, validation_index)}
         settings["gradient_alignment"] = dict(labels.identity, weight=args.gradient_weight,
                                               eps=args.gradient_eps, selection=args.selection, coverage=coverage)
         print("Gradient alignment: {} {} weight={} coverage={}".format(
             labels.identity["method"], labels.identity["axes"], args.gradient_weight, coverage), flush=True)
+        if args.distractor_rho is not None:
+            settings["gradient_alignment"]["distractor_rho"] = args.distractor_rho
+            print("Top-1 distractor alignment | rho =", args.distractor_rho, flush=True)
+        if args.layout_features is not None:
+            from .layout_features import LayoutCache
+            layouts = LayoutCache(args.layout_features, train_index, cache, labels)
+            layout_config = dict(layouts.identity, fraction=args.layout_fraction, groups_per_step=args.layout_groups)
+            settings["gradient_alignment"]["layout"] = layout_config
+            print("Paired layout supervision:", layout_config, flush=True)
         if args.selection == "joint":
             selection = "minimize validation balanced preference loss + gradient_weight * (1 - mean cosine)"
     priority = train_index.priority_sampling
@@ -182,7 +201,7 @@ def train(args):
         write_json(output / "run.json", run)
     step = make_train_step(config, normalization, args.learning_rate, args.weight_decay,
                            args.grad_clip, args.score_penalty, gradient_weight=args.gradient_weight,
-                           gradient_eps=args.gradient_eps)
+                           gradient_eps=args.gradient_eps, distractor_rho=args.distractor_rho)
     predict = make_predict(config, normalization)
     if labels:
         alignment_predict = make_alignment_predict(config, normalization, args.gradient_eps)
@@ -210,12 +229,18 @@ def train(args):
         for epoch in range(start_epoch + 1, args.epochs + 1):
             started = time.monotonic()
             sampled = train_index.make_batch_indices(args.batch_size, steps, args.seed + epoch)
+            if layouts is not None:
+                # Separate RNG leaves preference draws unchanged across all four arms.
+                layout_draws = layouts.sample(steps, args.layout_groups, np.random.SeedSequence([args.seed, epoch, 1]))
             losses = []
             components = []
-            for positions in sampled:
+            for step_number, positions in enumerate(sampled):
                 batch, rows = pair_batch(train_index, cache, positions)
                 if labels:
                     labels.attach_pairs(batch, rows)
+                    if layouts is not None:
+                        batch["layout"] = layouts.fetch(layout_draws[step_number])
+                        batch["layout_fraction"] = np.float32(args.layout_fraction)
                     params, optimizer, loss, grad_norm, aux = step(params, optimizer, batch)
                     components.append(jax.device_get(aux))
                 else:
@@ -261,6 +286,9 @@ def train(args):
                               train_gradient_count=count,
                               train_gradient_cosine=(sum(float(c["gradient_count"] * c["gradient_cosine"])
                                                          for c in components) / count if count else None))
+                if layouts is not None:
+                    record.update(train_layout_loss=float(np.mean([c["layout_loss"] for c in components])),
+                                  train_layout_cosine=float(np.mean([c["layout_cosine"] for c in components])))
             if priority:
                 observed = defaultdict(Counter)
                 for i in sampled.flat:
@@ -275,6 +303,9 @@ def train(args):
                 print("  train_pref={:.5f} train_grad={:.5f} valid_sides={} val_joint={:.5f} | {}".format(
                     record["train_preference_loss"], record["train_gradient_loss"], count,
                     metrics["joint_loss"], format_alignment(alignment)), flush=True)
+                if layouts is not None:
+                    print("  layout_loss={train_layout_loss:.5f} layout_cos={train_layout_cosine:+.4f}".format(
+                        **record), flush=True)
             if bad_epochs >= args.patience:
                 break
         status = {"status": "complete", "completed_epoch": epoch, "best_validation_macro_accuracy": best_metric,
@@ -310,6 +341,11 @@ def main():
                         help="Weight on gradient alignment, disabled by default")
     parser.add_argument("--gradient-eps", type=float, default=Args.gradient_eps,
                         help="Floor on the joint action gradient L2 norm")
+    parser.add_argument("--distractor-rho", type=float, help="Enable differentiable hardest-rival weighting, e.g. 0.5")
+    parser.add_argument("--layout-features", type=Path, help="Train-only paired layout HDF5")
+    parser.add_argument("--layout-groups", type=int, default=Args.layout_groups, help="Four matches per group")
+    parser.add_argument("--layout-fraction", type=float, default=Args.layout_fraction,
+                        help="Fraction of alignment loss from layout groups, independent of preference loss")
     parser.add_argument("--selection", choices=("preference", "joint"), default=Args.selection,
                         help="Early stop on original preference accuracy or combined validation loss")
     parser.add_argument("--resume", action="store_true")

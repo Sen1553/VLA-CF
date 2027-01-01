@@ -64,7 +64,8 @@ class _ObjectSwaps:
 
 
 def evaluate(preferences_dir, features, checkpoint, split="validation", batch_size=16,
-             ablate_actions=False, *, gradient_labels=None, gradient_eps=None, object_pair=None):
+             ablate_actions=False, *, gradient_labels=None, gradient_eps=None, object_pair=None,
+             include_distractors=False):
     checkpoint = Path(checkpoint)
     if not checkpoint.is_file():
         raise FileNotFoundError("Checkpoint not found: {}. Use best.npz inside the actual training --output-dir.".format(checkpoint))
@@ -81,13 +82,13 @@ def evaluate(preferences_dir, features, checkpoint, split="validation", batch_si
     if gradient_labels is not None:
         if ablate_actions or config.action_mode != "full":
             raise ValueError("Gradient metrics require an unmasked action-conditioned scorer")
-        labels = GradientLabels(gradient_labels, cache)
+        labels = GradientLabels(gradient_labels, cache, include_distractors=include_distractors)
         labels.require_index(index, cache)
         trained = metadata.get("training_config", {}).get("gradient_alignment", {})
         eps = trained.get("eps", 1e-6) if gradient_eps is None else gradient_eps
         alignment_predict = make_alignment_predict(config, metadata["normalization"], eps)
-    elif gradient_eps is not None:
-        raise ValueError("--gradient-eps requires --gradient-labels")
+    elif gradient_eps is not None or include_distractors:
+        raise ValueError("--gradient-eps or --include-distractors requires --gradient-labels")
     if object_pair is not None:
         # Validate the complete split before narrowing its denominators. The
         # cache and gradient file must retain their original provenance.
@@ -121,6 +122,7 @@ def main():
     parser.add_argument("--object-pair", nargs=2, metavar=("ID1", "ID2"),
                         help="Only same-window instruction swaps between these two object IDs, in either order")
     parser.add_argument("--gradient-labels", type=Path, help="Also evaluate action gradients against offline directions")
+    parser.add_argument("--include-distractors", action="store_true", help="Report own win and gap vs all legal rivals")
     parser.add_argument("--gradient-eps", type=float, help="Optional gradient norm floor, defaults to checkpoint setting")
     parser.add_argument("--verbose-json", action="store_true", help="Print full JSON instead of the compact summary")
     args = parser.parse_args()
@@ -130,7 +132,7 @@ def main():
     result, records = evaluate(args.preferences_dir, args.features, args.checkpoint,
                                args.split, args.batch_size, args.ablate_actions,
                                gradient_labels=args.gradient_labels, gradient_eps=args.gradient_eps,
-                               object_pair=args.object_pair)
+                               object_pair=args.object_pair, include_distractors=args.include_distractors)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with predictions.open("x", encoding="utf-8") as stream:
         for record in records:

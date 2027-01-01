@@ -9,16 +9,43 @@ import numpy as np
 from .common import file_sha256
 
 
+# CF19 task conditions list at most six legal pick instances including the target.
+MAX_DISTRACTORS = 5
+
+
+def validate_distractors(directions, mask, ids, target, valid, targets):
+    """Check padded directions against the corresponding target tensor, mask and IDs."""
+    shape = (len(target), MAX_DISTRACTORS)
+    if (directions.shape != shape + target.shape[1:] or directions.dtype != np.float32
+            or mask.shape != shape or mask.dtype != np.bool_ or ids.shape != shape or ids.dtype.kind != "U"
+            or np.any(mask & (~valid[:, None] | (ids == ""))) or np.any(ids == targets[:, None])
+            or np.any((ids == "basket_1") | (ids == "plate_1"))):
+        raise ValueError("Invalid distractor directions, masks or object IDs")
+    for row in ids:
+        names = [name for name in row if name]
+        if len(set(names)) != len(names):
+            raise ValueError("Duplicate distractor object IDs")
+    if (not np.allclose(np.linalg.norm(directions[mask], axis=(1, 2)), 1., atol=1e-5)
+            or np.any(directions[~mask])):
+        raise ValueError("Distractor directions must be unit vectors or masked zeros")
+
+
 class GradientLabels:
     """A separate, immutable label file. No simulator evidence enters score()."""
 
-    def __init__(self, path, cache):
+    def __init__(self, path, cache, *, include_distractors=False):
         self.sha256 = file_sha256(path)
+        self.include_distractors = include_distractors
         with np.load(path, allow_pickle=False) as z:
             meta = json.loads(z["metadata_json"].item())
             ids, windows, splits, targets = (z[key] for key in (
                 "match_ids", "window_ids", "splits", "scoring_object_ids"))
             self.actions, self.target, self.valid = (z[key] for key in ("actions", "directions", "valid"))
+            if include_distractors:
+                keys = ("distractor_directions", "distractor_valid", "distractor_object_ids")
+                if meta["settings"].get("include_distractors") is not True or not set(keys).issubset(z.files):
+                    raise ValueError("Rebuild gradient labels with --include-distractors for relative supervision")
+                self.distractors, self.distractor_valid, self.distractor_ids = (z[key] for key in keys)
         if (meta.get("schema") != "pick_gradient_labels_v1" or
                 meta.get("preferences_fingerprint") != cache.fingerprint or
                 meta.get("horizon") != cache.horizon or cache.horizon != 5 or
@@ -37,6 +64,9 @@ class GradientLabels:
         if (not np.allclose(np.linalg.norm(self.target[self.valid], axis=(1, 2)), 1., atol=1e-5)
                 or np.any(self.target[~self.valid])):
             raise ValueError("Gradient directions must be unit vectors or masked zeros")
+        if include_distractors:
+            validate_distractors(self.distractors, self.distractor_valid, self.distractor_ids,
+                                 self.target, self.valid, targets)
         self.row = {mid: i for i, mid in enumerate(ids.tolist())}
         self.windows, self.splits, self.targets = windows, splits, targets
         self.identity = {key: meta[key] for key in ("schema", "axes", "method", "plan_id", "model_sha256", "settings")}
@@ -52,6 +82,16 @@ class GradientLabels:
         if any(self.windows[i] != index.matches[mid]["window_id"] or
                self.targets[i] != index.matches[mid]["scoring_object_id"] for i, mid in zip(positions, ids)):
             raise ValueError("Gradient match/window/target provenance differs from preference indices")
+        if self.include_distractors:
+            # Merged holdout indices omit the source catalogs. In that case,
+            # still check that all prompts in each variant use the same set.
+            catalogs = {key: set(ids) for key, ids in index.manifest.get("candidate_objects", {}).items()}
+            for i in positions:
+                window = index.windows[self.windows[i]]
+                scene = window.get("scene_variant_id", window["scene_id"])
+                observed = {name for name in self.distractor_ids[i] if name} | {self.targets[i]}
+                if observed != catalogs.setdefault(scene, observed):
+                    raise ValueError("Gradient distractors disagree with the pick catalog for " + scene)
         with h5py.File(cache.path, "r") as h:
             cached = h["actions"][[i for i, mid in enumerate(cache.match_ids) if mid in index.matches]]
         if not np.array_equal(self.actions[positions], cached):
@@ -65,6 +105,9 @@ class GradientLabels:
         positions = [self.row[mid] for mid in ids]
         batch["gradient_target"] = self.target[positions]
         batch["gradient_mask"] = self.valid[positions].astype(np.float32)
+        if self.include_distractors:
+            batch["gradient_distractors"] = self.distractors[positions]
+            batch["gradient_distractor_mask"] = self.distractor_valid[positions]
 
     def attach_pairs(self, batch, rows):
         # pair_batch concatenates all positives followed by all negatives.
@@ -125,6 +168,7 @@ def evaluate_alignment(params, index, cache, labels, batch_size, predict, *, gro
         raise ValueError("Alignment evaluation requires a positive batch size and valid labels")
     measures, unit, by_task = {}, {}, defaultdict(list)
     sides = {"matched": [], "alternate": []}
+    gaps = []
     for start in range(0, len(ids), batch_size):
         group = ids[start:start + batch_size]
         padded = group + [group[-1]] * (batch_size - len(group))
@@ -133,6 +177,12 @@ def evaluate_alignment(params, index, cache, labels, batch_size, predict, *, gro
         cosines, norms, gradients = map(np.asarray, predict(params, batch))
         if not all(np.isfinite(x).all() for x in (cosines, norms, gradients)):
             raise FloatingPointError("Nonfinite validation action gradient")
+        if labels.include_distractors:
+            # One gap per unpadded match against its most aligned legal rival.
+            mask = batch["gradient_distractor_mask"][:len(group)]
+            diff = batch["gradient_target"][:len(group), None] - batch["gradient_distractors"][:len(group)]
+            differences = np.sum(gradients[:len(group), None] * diff, axis=(2, 3))
+            gaps.extend(np.where(mask, differences, np.inf).min(axis=1)[mask.any(axis=1)])
         for i, mid in enumerate(group):
             match = index.matches[mid]
             window = index.windows[match["window_id"]]
@@ -157,11 +207,15 @@ def evaluate_alignment(params, index, cache, labels, batch_size, predict, *, gro
         margins = np.asarray(margins, dtype=float)
         swap.update(both_prefer_own_fraction=float(np.mean((margins > 0).all(axis=1))),
                     mean_margin=float(margins.mean()))
-    return dict(labels=labels.identity, total_matches=len(index.matches),
-                overall=_statistics(list(measures.values())),
-                by_role={key: _statistics(rows) for key, rows in sides.items()},
-                by_task={key: _statistics(rows) for key, rows in by_task.items()}, instruction_swap=swap,
-                **(_swap_groups(index, measures, paired) if group_swaps else {}))
+    report = dict(labels=labels.identity, total_matches=len(index.matches),
+                  overall=_statistics(list(measures.values())),
+                  by_role={key: _statistics(rows) for key, rows in sides.items()},
+                  by_task={key: _statistics(rows) for key, rows in by_task.items()}, instruction_swap=swap,
+                  **(_swap_groups(index, measures, paired) if group_swaps else {}))
+    if labels.include_distractors:
+        report["distractors"] = dict(count=len(gaps), mean_gap=float(np.mean(gaps)) if gaps else None,
+                                     own_win_fraction=float(np.mean(np.asarray(gaps) > 0.)) if gaps else None)
+    return report
 
 
 def format_alignment(report):
@@ -174,6 +228,10 @@ def format_alignment(report):
         overall["count"], report["total_matches"], fmt(overall["mean_cosine"]),
         fmt(roles["matched"]["mean_cosine"]), fmt(roles["alternate"]["mean_cosine"]),
         "{:.1%}".format(both) if both is not None else "n/a", swap["pairs"]))
+    if "distractors" in report:
+        d = report["distractors"]
+        line += "\nDistractors | n={} own_win={} mean_gap={}".format(
+            d["count"], "{:.1%}".format(d["own_win_fraction"]) if d["count"] else "n/a", fmt(d["mean_gap"]))
     if "by_collection_branch" not in report:
         return line
     lines = [line, "Complete swaps only | cosine for each instruction"]

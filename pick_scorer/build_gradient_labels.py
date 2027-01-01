@@ -13,7 +13,9 @@ import numpy as np
 
 from eval import pick_action_windows as windows
 from eval import pick_jacobian_replay as calibration
+from eval.pick_instruction_catalog import candidate_ids
 from eval.validate_pick_jacobian_directions import _inputs
+from .alignment import MAX_DISTRACTORS
 from .common import preference_fingerprint
 from .data import PairIndex
 
@@ -97,6 +99,26 @@ def _direction(matrix, goal, endpoint, min_distance_mm):
     return (projected / norm).reshape(calibration.HORIZON, dim), ""
 
 
+def distractor_labels(matrix, candidates, target, goals, endpoint, min_distance_mm, *, valid_target=True):
+    """Project every other legal pick instance at the same action endpoint."""
+    candidates = tuple(candidates)
+    if (target not in candidates or len(set(candidates)) != len(candidates)
+            or not set(candidates).issubset(goals)):
+        raise ValueError("Pick candidates disagree with the scoring target or recorded geometry")
+    rivals = tuple(name for name in candidates if name != target)
+    if len(rivals) > MAX_DISTRACTORS:
+        raise ValueError("More than {} distractors in the episode catalog".format(MAX_DISTRACTORS))
+    directions = np.zeros((MAX_DISTRACTORS, calibration.HORIZON, matrix.shape[0]), np.float32)
+    valid = np.zeros(MAX_DISTRACTORS, bool)
+    if valid_target:
+        for slot, name in enumerate(rivals):
+            direction, reason = _direction(matrix, goals[name], endpoint, min_distance_mm)
+            if not reason:
+                directions[slot] = direction
+                valid[slot] = True
+    return directions, valid, rivals + ("",) * (MAX_DISTRACTORS - len(rivals))
+
+
 def _label_split(index, plan, matrix, settings, verified):
     near = _near_windows(index)
     by_source = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
@@ -125,6 +147,9 @@ def _label_split(index, plan, matrix, settings, verified):
                 names = [windows._text(v) for v in group["object_names"][:]]
                 if len(names) != len(set(names)):
                     raise ValueError("Duplicate object ID in " + group.name)
+                # Some physical candidates have no unambiguous language alias.
+                # The recorded task conditions exclude the destination and fixtures.
+                candidates = candidate_ids(group) if settings.get("include_distractors") else None
                 for wid, matches in queries.items():
                     window = index.windows[wid]
                     if window.get("task_key", task) != task or window["split"] != index.split:
@@ -140,11 +165,16 @@ def _label_split(index, plan, matrix, settings, verified):
                         direction, skip = None, reason
                         if not skip:
                             direction, skip = _direction(matrix, goals[target], endpoint, settings["min_distance_mm"])
-                        yield match, actions, direction, skip
+                        distractors = None
+                        if candidates is not None:
+                            distractors = distractor_labels(matrix, candidates, target, goals, endpoint,
+                                                            settings["min_distance_mm"], valid_target=not skip)
+                        yield match, actions, direction, skip, distractors
 
 
 def build_gradient_labels(work_dir, preferences_dir, output, *, model_dir=None, method="full",
-                          splits=("train", "validation"), phase="approach", min_distance_mm=0., xyz_limit=None):
+                          splits=("train", "validation"), phase="approach", min_distance_mm=0., xyz_limit=None,
+                          include_distractors=False):
     output = Path(output)
     if output.exists():
         raise FileExistsError("Choose a new label output: " + str(output))
@@ -159,6 +189,8 @@ def build_gradient_labels(work_dir, preferences_dir, output, *, model_dir=None, 
     if preference_fingerprint(preferences_dir) != run["preferences_fingerprint"]:
         raise ValueError("Preferences differ from the calibration plan")
     settings = dict(phase=phase, min_distance_mm=min_distance_mm, xyz_limit=limit)
+    if include_distractors:
+        settings["include_distractors"] = True
     matrix = models[method]
     rows, verified, counts = [], {}, {}
     for split in splits:
@@ -166,13 +198,18 @@ def build_gradient_labels(work_dir, preferences_dir, output, *, model_dir=None, 
         if not index.matches:
             raise ValueError("No paired matches in " + split)
         skipped = Counter()
-        for match, actions, direction, reason in _label_split(index, plan, matrix, settings, verified):
+        with_distractors = 0
+        for match, actions, direction, reason, distractors in _label_split(index, plan, matrix, settings, verified):
             if reason:
                 skipped[reason] += 1
                 direction = np.zeros((calibration.HORIZON, len(run["axes"])))
-            rows.append((match, actions, direction, reason))
+            if distractors is not None and distractors[1].any():
+                with_distractors += 1
+            rows.append((match, actions, direction, reason, distractors))
         counts[split] = dict(matches=len(index.matches), windows=len(index.windows),
                              valid=len(index.matches) - sum(skipped.values()), skipped=dict(skipped))
+        if include_distractors:
+            counts[split]["with_valid_distractors"] = with_distractors
         print("{}: {}".format(split, counts[split]), flush=True)
     if preference_fingerprint(preferences_dir) != run["preferences_fingerprint"]:
         raise ValueError("Preference indices changed during label generation")
@@ -185,12 +222,16 @@ def build_gradient_labels(work_dir, preferences_dir, output, *, model_dir=None, 
                     preferences_fingerprint=run["preferences_fingerprint"], units="raw_command",
                     order="step_then_axis", splits=list(splits), settings=settings, counts=counts)
     rows.sort(key=lambda row: row[0]["match_id"])
-    matches, actions, directions, reasons = zip(*rows)
+    matches, actions, directions, reasons, distractors = zip(*rows)
     arrays = {key + "s": np.asarray([m[key] for m in matches], dtype=str)
               for key in ("match_id", "window_id", "split", "scoring_object_id")}
     arrays.update(actions=np.asarray(actions, np.float32), directions=np.asarray(directions, np.float32),
                   valid=np.asarray([not reason for reason in reasons]), skip_reasons=np.asarray(reasons, dtype=str),
                   metadata_json=np.asarray(json.dumps(metadata, sort_keys=True, allow_nan=False)))
+    if include_distractors:
+        rivals, valid, ids = zip(*distractors)
+        arrays.update(distractor_directions=np.asarray(rivals), distractor_valid=np.asarray(valid),
+                      distractor_object_ids=np.asarray(ids, dtype=str))
     if not np.isfinite(arrays["actions"]).all():
         raise ValueError("Actions are not representable in the feature cache")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -213,6 +254,8 @@ def main(argv=None):
     parser.add_argument("--min-distance-mm", type=float, default=0.,
                         help="Mask goal distances at or below this value in the calibrated axes")
     parser.add_argument("--xyz-limit", type=float, help="Raw XYZ component bound, defaults to plan setting")
+    parser.add_argument("--include-distractors", action="store_true",
+                        help="Also project all other legal pick candidates for relative gradient supervision")
     return build_gradient_labels(**vars(parser.parse_args(argv)))
 
 

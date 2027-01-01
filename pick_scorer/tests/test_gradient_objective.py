@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from pick_scorer.engine import init_optimizer, make_alignment_predict, make_train_step
-from pick_scorer.model import ScorerConfig, action_gradient, init_params, joint_loss, preference_loss
+from pick_scorer.model import ScorerConfig, action_gradient, alignment_loss, init_params, joint_loss, preference_loss
 
 
 class GradientObjectiveTest(unittest.TestCase):
@@ -71,6 +71,56 @@ class GradientObjectiveTest(unittest.TestCase):
 
         difference = (alignment(1e-3) - alignment(-1e-3)) / 2e-3
         np.testing.assert_allclose(difference, size, rtol=.01, atol=1e-4)
+
+    def test_hardest_angular_violation_and_its_weight_are_differentiable(self):
+        # The first rival has lower cosine than the second but a larger margin.
+        batch = dict(gradient_mask=jnp.ones(1), gradient_target=jnp.array([[[1., 0.]]]),
+                     gradient_distractors=jnp.array([[[[0., 1.]], [[.8, .6]], [[jnp.nan, jnp.nan]]]]),
+                     gradient_distractor_mask=jnp.array([[True, True, False]]))
+
+        def loss(unit, data, rho):
+            return alignment_loss(unit[:, 0, 0], unit, data, jnp.ones(1), rho)[0]
+
+        unit = jnp.array([[[.6, .8]]])
+        compute = jax.jit(jax.value_and_grad(loss))
+        value, derivative = compute(unit, batch, .5)
+        self.assertAlmostEqual(float(value), .4 * (1. + .5 + .8 - .6), places=6)
+        np.testing.assert_allclose(derivative, [[[-2.1, .4]]], atol=1e-6)
+        masked = dict(batch, gradient_distractor_mask=jnp.zeros((1, 3), bool))
+        absolute = compute(unit, batch, None)
+        for actual, expected in zip(compute(unit, masked, .5), absolute):
+            np.testing.assert_array_equal(actual, expected)
+        satisfied = jnp.array([[[.96, -.28]]])
+        for actual, expected in zip(compute(satisfied, batch, .5), compute(satisfied, batch, None)):
+            np.testing.assert_array_equal(actual, expected)
+
+    def test_layout_mixes_only_alignment_with_same_relative_rule_and_unit_weights(self):
+        _, _, unit = self.predict(self.params, self.batch)
+        orig = dict(self.batch, gradient_distractors=unit[:, None], gradient_distractor_mask=jnp.ones((4, 1)))
+        layout = {key: value[:2] for key, value in self.inputs.items()}
+        layout.update(actions=-layout["actions"], gradient_target=self.batch["gradient_target"][:2],
+                      gradient_mask=jnp.ones(2))
+        _, _, layout_unit = self.predict(self.params, layout)
+        layout.update(gradient_distractors=layout_unit[:, None], gradient_distractor_mask=jnp.ones((2, 1)))
+
+        def reference(data, weights):
+            cos, _, _ = self.predict(self.params, data)
+            # For a rival equal to the unit gradient, s_j = 1 and d_i dot d_j = s_i.
+            return float(jnp.sum(data["gradient_mask"] * weights * (1. - cos) * (1. + 1.5 * (1. - cos)))
+                         / jnp.sum(data["gradient_mask"]))
+
+        original = reference(orig, jnp.array([.2, .85, .2, .85]))
+        augmented = reference(layout, jnp.ones(2))
+        combined = dict(orig, layout=layout, layout_fraction=.25)
+        loss, aux = joint_loss(self.params, self.config, self.norm, combined, .001, .3, 1e-6, .5)
+        expected = .75 * original + .25 * augmented
+        preference = preference_loss(self.params, self.config, self.norm, self.preference)
+        self.assertAlmostEqual(float(aux["layout_loss"]), augmented, places=5)
+        self.assertAlmostEqual(float(aux["gradient_loss"]), expected, places=5)
+        self.assertEqual(float(aux["gradient_count"]), 3.)
+        self.assertAlmostEqual(float(aux["layout_cosine"]), float(self.predict(self.params, layout)[0].mean()),
+                               places=5)
+        self.assertAlmostEqual(float(loss), float(preference) + .3 * expected, places=5)
 
     def test_all_masked_batch_preserves_preference_and_zero_derivative_is_finite(self):
         batch = dict(self.batch, gradient_target=jnp.full((4, 5, 2), jnp.nan), gradient_mask=jnp.zeros(4))
