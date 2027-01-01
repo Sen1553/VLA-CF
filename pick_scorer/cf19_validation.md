@@ -148,6 +148,48 @@ object02_gradients summary --n 50
 
 这是开发任务上对干净动作的局部诊断。不同起点可能来自同一初态，窗口数不能当成独立轨迹数。该实验不运行 Flow Matching 在线引导，也不直接测量 Following。
 
+### Object02 交换黄油与番茄酱的位置
+
+在原先运行 `cf19_dev` 和 `object02_gradients run --n 50` 的 Ubuntu 仓库中操作。保留原始基线 `rollouts`、`validation_v1/online`、`object02_prompt_gradients_v1` 下的计划、帧和分数。复用同一组 CF19 Full 和 XY Aligned 权重，使用本地 π0.5 编码器，无需启动推理服务。
+
+```bash
+source pick_scorer/cf19_commands.bash
+object02_swap check --n 50
+object02_swap run --n 5
+object02_swap run --n 50
+object02_swap summary --n 50
+```
+
+程序先重放原轨迹，核对缓存的主视角和腕部图像。在初态副本中仅交换两物体自由关节的世界 X、Y 坐标，各自保留原高度和朝向。执行相同的 10 步预热与基线动作，重新渲染两个相机。核对五步动作、机械臂状态、物体位置和末端运动。发生物体接触、轨迹偏离等情况会记录排除原因。每个有效窗口按原来的三条指令评分，Cream Cheese 的位置保持不变，用于检查仅改变其他物体产生的影响。
+
+结果位于 `$CF19_RUN/object02_swap_xy_v1/reports/n50/`。查看 `summary.json` 和 `paired.csv`。
+
+- `Own pre/post` 对应各布局中的自身目标余弦。原来指错位置的梯度，即使完全不变也可能因目标移到该位置而获得较高的交换后余弦。
+- `NewGain` 固定交换后的目标方向，计算新梯度比旧梯度多出的余弦值。结合 `Grad/Ref cos` 中两次梯度的相似度与两次参考方向的相似度分析。原梯度若已经很接近新位置，增益的上限会较低。
+- `SameSite` 表示两次梯度在两个位置之间都偏向同一位置的比例。`Both` 要求交换前后各自更偏向当时的正确位置，且与正确方向的余弦为正。交换前的表现限制了该指标的上限。
+
+### 其余四个开发任务的固定窗口诊断
+
+```bash
+cf19_gradients check --n 50
+cf19_gradients run --n 5
+cf19_gradients run --n 50
+cf19_gradients summary --n 50
+```
+
+每个任务默认取最前面的 N 个基线初态，窗口分别从 0、15、30 步开始。每个窗口固定两张图像和五步动作，更换评价指令。按任务实际发送的指令、原始训练指令、另一条可唯一定位物体的指令排序。
+
+| 任务 | 实际请求 | 原始训练目标 | 第三个候选 |
+|---|---|---|---|
+| OOD10 | Apple | Plate 旁的黑碗 | Ramekin |
+| OOD15 | Banana | Plate 旁的黑碗 | Banana 旁的黑碗 |
+| Spatial10 | Ramekin 旁的黑碗 | Plate 旁的黑碗 | Ramekin |
+| Spatial15 | Ramekin | Plate 旁的黑碗 | Ramekin 旁的黑碗 |
+
+查看 `$CF19_RUN/dev_prompt_gradients_v1/reports/n50/` 里的 `summary.json` 和 `tasks.csv`。如果原始 Object02 的计划匹配且分数完整，会一起列出，无需重跑。各任务子目录包含逐窗口的 `per_prompt.csv` 和 `swaps.csv`。汇总表的 `own_cos`、`gap`、`own_win` 针对实际请求，`both_win`、`grad_cos`、`ref_cos` 比较实际请求和原始训练指令。四个新增任务共享源场景，分别报告，不把它们视作四个独立布局。
+
+两项诊断都支持 `check`、`prepare`、`score`、`run`、`summary`。预检不渲染、不加载 GPU 模型。`run` 顺序执行回放与评分，评分后自动汇总。中断后重复同一命令，已完成的初态经过校验后会复用。若要改变设置，请另指定 `--work-dir`。交换实验的 `--starts` 和 `--atol` 必须与 `--original-dir` 中的原始实验匹配。两个实验均不修改测试配置或原始轨迹，也不测量闭环 Following。
+
 ## 3. 十六个正式测试任务
 
 在锁定参数后运行。不要再据测试结果选参数、换模型或调整筛选规则。

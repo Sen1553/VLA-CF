@@ -142,6 +142,24 @@ object02_gradients() {
     *) echo 'Use object02_gradients check|prepare|score|run|summary [--n 5|50]' >&2; return 2 ;;
   esac
 }
+_cf19_diagnostic() {
+  _cf19_root || return
+  local experiment="$1" stage="${2:-run}"
+  shift
+  if (( $# )); then shift; fi
+  case "$stage" in
+    run)
+      _cf19_diagnostic "$experiment" prepare "$@" && _cf19_diagnostic "$experiment" score "$@" ;;
+    score)
+      PYTHONPATH="$CF19_ROOT/openpi-cf/src:$CF19_ROOT/openpi-cf/packages/openpi-client/src:$PYTHONPATH" \
+        nice -n 10 "$CF19_PY" -X faulthandler -u -m eval.cf19_dev_gradients "$experiment" score --pi "$CF19_PI" "$@" ;;
+    check|prepare|summary)
+      nice -n 10 "$CF19_LAB" -X faulthandler -u -m eval.cf19_dev_gradients "$experiment" "$stage" --pi "$CF19_PI" "$@" ;;
+    *) echo 'Use check, prepare, score, run or summary followed by --n N' >&2; return 2 ;;
+  esac
+}
+object02_swap() { _cf19_diagnostic swap "$@"; }
+cf19_gradients() { _cf19_diagnostic dev "$@"; }
 cf19_select() { _cf19_online_cmd select; }
 cf19_test() { _cf19_rollouts test "$@"; }
 cf19_summary() { _cf19_online_cmd summary; }

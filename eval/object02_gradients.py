@@ -86,10 +86,12 @@ def select_windows(traj, starts):
     return keep, skipped
 
 
-def baseline(dev, n):
+def baseline(dev, n, task=axes.TASK):
+    if dev["tasks"][task]["role"] != "online_dev":
+        raise ValueError("Fixed window diagnostics require a development task")
     seen, groups = set(), set()
     for job in cf.schedule(dev, "dev", dev["choices"]):
-        if job["task"] != axes.TASK or job["arm"] != "baseline" or job["start"] >= n:
+        if job["task"] != task or job["arm"] != "baseline" or job["start"] >= n:
             continue
         rows = cf.read_batch(axes.SOURCE, "dev", dev, job, verify=True)
         paths = (Path(rows[0]["directory"]) / "trajectories").glob("*.json")
@@ -133,7 +135,7 @@ def _check_controller(scene, calibration):
     env = scene.sim
     actual = dict(control_freq=float(env.env.control_freq), config=json.loads(_controller_config_json(env.robots[0])))
     expected = next(iter(calibration["controllers_by_task"].values()))
-    _check_controller(expected, actual, calibration["settings"]["controller_compatibility"], axes.TASK)
+    _check_controller(expected, actual, calibration["settings"]["controller_compatibility"], scene.task_key)
 
 
 def _save(path, value):
@@ -159,13 +161,20 @@ def _verify_frames(path, receipt):
 
 
 def prepare(args):
-    from eval.collect_pick_data import _check_linux_host
-    from eval.object02_fixed_replay import capture, open_scene
+    from eval.object02_fixed_replay import capture
 
     if args.stage == "check" and (not args.pi or not all((args.pi / part).is_dir() for part in ("params", "assets"))):
         raise ValueError("Set CF19_PI to the pi05_libero directory containing params and assets")
     dev, plan = source_plan(args.starts, args.atol)
     calibration = _check_scene(plan)
+    prepare_cache(args, plan, calibration, baseline(dev, args.n), capture)
+
+
+def prepare_cache(args, plan, calibration, episodes, capture):
+    """Stream verified episodes to disk. Only a physical intervention may omit extra rows."""
+    from eval.collect_pick_data import _check_linux_host
+    from eval.object02_fixed_replay import open_scene
+
     root = args.work_dir
     path = root / "plan.json"
     check = args.stage == "check"
@@ -178,15 +187,23 @@ def prepare(args):
     skipped = Counter()
     with ExitStack() as stack:
         scene = None
-        for init, traj in baseline(dev, args.n):
+        for init, traj in episodes:
             starts, omit = select_windows(traj, args.starts)
             skipped.update(r["reason"] for r in omit)
             count += len(starts)
             frame, meta, _ = _paths(root, init)
             record = dict(init=init, plan=cf.digest(plan), source=cf.digest(traj),
-                          group=traj["pick_guidance"]["split_group_id"], starts=starts, skipped=omit)
+                          group=traj["pick_guidance"]["split_group_id"])
             if meta.exists():
-                _verify_frames(frame, _load(meta, **record))
+                rec = _load(meta, **record)
+                extra = rec["skipped"][len(omit):]
+                lost = {r["step"] for r in extra}
+                if (rec["skipped"][:len(omit)] != omit or not lost.issubset(starts) or len(lost) != len(extra)
+                        or (lost and not plan.get("swap_xy")) or rec["starts"] != [s for s in starts if s not in lost]):
+                    raise ValueError(f"Window selection changed in {meta}")
+                count -= len(extra)
+                skipped.update(r["reason"] for r in extra)
+                _verify_frames(frame, rec)
                 cached += 1
                 continue
             if check:
@@ -196,26 +213,37 @@ def prepare(args):
                 _check_linux_host()
                 if scene is None:
                     scene = stack.enter_context(open_scene(plan["task"], plan["seed"]))
-                print(f"Replay Object02 baseline init={init} starts={starts}")
-                rows = capture(scene, plan["task"], traj, starts, IDS, args.atol)
+                print(f"Replay {plan.get('name', 'object02')} init={init} starts={starts}")
+                rows = capture(scene, plan["task"], traj, starts, plan["object_ids"], args.atol)
                 _check_controller(scene, calibration)
+                if len(rows) != len(starts):
+                    raise ValueError("Capture must return a result for every requested start")
+                if plan.get("swap_xy"):
+                    extra = [dict(step=t, reason=r["skip_reason"]) for t, r in zip(starts, rows) if "skip_reason" in r]
+                    omit.extend(extra)
+                    skipped.update(r["reason"] for r in extra)
+                    count -= len(extra)
+                    starts = [t for t, r in zip(starts, rows) if "skip_reason" not in r]
+                    rows = [r for r in rows if "skip_reason" not in r]
+            if starts:
                 frame.parent.mkdir(parents=True, exist_ok=True)
                 temp = frame.with_suffix(".tmp")
                 with temp.open("wb") as f:
                     np.savez_compressed(f, **{k: np.stack([r[k] for r in rows]) for k in INPUTS + EVIDENCE})
                 temp.replace(frame)
                 sha = file_sha256(frame)
-            _save(meta, dict(record, sha=sha))
+            _save(meta, dict(record, starts=starts, skipped=omit, sha=sha))
     print(f"{args.stage}: baseline states={args.n} cached={cached} windows={count} "
           f"prompt encodings={count * 3} skipped={dict(skipped)}")
     if not count:
         raise ValueError("No complete pre-close windows in the selected range")
 
 
-def score(args, plan):
+def score(args, plan, scorer=None):
     from eval.collect_pick_data import _check_linux_host
 
-    scorer = None
+    if scorer is not None and scorer.checkpoint_sha256 != {k: v["sha"] for k, v in plan["models"].items()}:
+        raise ValueError("Different checkpoints between tasks")
     for init in range(args.n):
         frame, meta, path = _paths(args.work_dir, init)
         rec = _load(meta, init=init, plan=cf.digest(plan))
@@ -242,6 +270,7 @@ def score(args, plan):
                 geometry = {k: arrays[k][i].tolist() for k in EVIDENCE}
                 windows.append(dict(init=init, step=t, models=models, actions=inputs["actions"].tolist(), **geometry))
         _save(path, dict(key, windows=windows))
+    return scorer
 
 
 def main(argv=None):
