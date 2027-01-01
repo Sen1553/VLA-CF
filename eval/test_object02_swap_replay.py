@@ -50,10 +50,42 @@ class SwapReplayTest(unittest.TestCase):
             "image": np.ones((2, 2, 3), np.uint8), "wrist_image": np.full((2, 2, 3), 2, np.uint8),
             "label_evidence/object_positions": self.swapped[::-1]}
 
-    def replay(self):
-        with patch.object(swap, "capture", return_value=self.originals), \
+    def replay(self, starts=(0, 10)):
+        with patch.object(swap, "capture", return_value=self.originals) as original_capture, \
                 patch("eval.collect_pick_data.SimulatorReader", return_value=self.reader):
-            return swap.capture_swap(self.scene, self.spec, self.traj, [0, 10], self.ids, 1e-5)
+            result = swap.capture_swap(self.scene, self.spec, self.traj, starts, self.ids, 1e-5)
+            self.assertEqual(original_capture.call_args[0][3], [0, 10])
+            return result
+
+    def test_realistic_unequal_settling_offsets_at_fixed_tolerance(self):
+        # Tomato Sauce rolls slightly while settling. Moving its free joint
+        # directly to the old Butter joint misses the intended site.
+        delta = np.array([0.00023904907137, 0.00006079703875])
+        self.initial[14:16] -= delta
+        self.states[0] = self.initial
+        before = self.initial.copy()
+        def settled(obs):
+            actual = self.swapped.copy()
+            actual[0, :2] = self.env.sim.data.qpos[2:4]
+            actual[2, :2] = self.env.sim.data.qpos[13:15] + delta
+            return {"obs/ee_pos": obs["robot0_eef_pos"], "state": np.zeros(8),
+                    "image": np.ones((2, 2, 3), np.uint8), "wrist_image": np.ones((2, 2, 3), np.uint8),
+                    "label_evidence/object_positions": actual[::-1]}
+        self.reader.read.side_effect = settled
+        self.assertGreater(np.max(np.abs(before[14:16] - self.goals[2, :2])), 1e-5)
+        for row in self.replay():
+            np.testing.assert_allclose(row["goals"], self.swapped, atol=1e-12, rtol=0)
+        np.testing.assert_array_equal(self.states[0], before)
+        changed = np.flatnonzero(self.env.set_init_state.call_args[0][0] != before)
+        np.testing.assert_array_equal(changed, [3, 4, 14, 15])
+
+    def test_later_only_requests_use_step_zero_for_calibration(self):
+        self.originals[1]["goals"][2, 0] += 0.002
+        result = self.replay([10])
+        self.assertEqual(result, [dict(skip_reason="swap_layout_drift")])
+        # A genuine change between t=0 and t=10 must not be calibrated away.
+        state = self.env.set_init_state.call_args[0][0]
+        np.testing.assert_allclose(state[3:5], self.goals[2, :2], atol=1e-12, rtol=0)
 
     def test_only_initial_xy_changed_replays_matching_history_and_two_cameras(self):
         result = self.replay()

@@ -13,7 +13,7 @@ from eval.cf19_metrics import _write_csv
 from pick_scorer.common import write_json
 
 
-DEFAULTS = {"swap": fixed.axes.RUN / "object02_swap_xy_v1",
+DEFAULTS = {"swap": fixed.axes.RUN / "object02_swap_xy_v2",
             "dev": fixed.axes.RUN / "dev_prompt_gradients_v1"}
 CONTROL = "object02"
 OTHERS = tuple(name for name in DEV_TASKS if name != CONTROL)
@@ -22,7 +22,8 @@ OTHERS = tuple(name for name in DEV_TASKS if name != CONTROL)
 def plans(experiment, starts, atol):
     dev, base = fixed.source_plan(starts, atol)
     if experiment == "swap":
-        return dev, base, {CONTROL: dict(base, schema="cf19_object02_swap_xy_v1", name=CONTROL,
+        return dev, base, {CONTROL: dict(base, schema="cf19_object02_swap_xy_v2", name=CONTROL,
+                                        swap_reference="post_warmup_body_xy",
                                         swap_xy=[fixed.IDS[0], fixed.IDS[2]], original=cf.digest(base))}
     catalog = cf.catalog()
     results = {}

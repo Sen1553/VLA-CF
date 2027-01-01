@@ -1,4 +1,4 @@
-"""Object02: replay the fixed baseline controls after exchanging only two initial XY positions."""
+"""Object02: exchange two settled XY positions under identical baseline controls."""
 
 import numpy as np
 
@@ -21,9 +21,16 @@ def _xy_indices(base):
     return np.asarray(indices)
 
 
-def _swapped(qpos, indices):
-    result = qpos.copy()
-    result[indices] = qpos[indices[::-1]]
+def _swapped(initial, indices, settled_xy):
+    """Place each body at the other's post-warmup site, retaining its own settling offset."""
+    settled_xy = np.asarray(settled_xy, dtype=float)
+    if settled_xy.shape != (2, 2) or not np.isfinite(settled_xy).all():
+        raise ValueError("Expected two finite baseline XY positions after warmup")
+    # The initial state stores free-joint positions, while the experiment
+    # compares settled body centres. Their offsets need not be identical.
+    offset = settled_xy - initial[indices]
+    result = initial.copy()
+    result[indices] = settled_xy[::-1] - offset
     return result
 
 
@@ -39,7 +46,7 @@ def _contact(base):
     return False
 
 
-def _reset_swapped(scene, spec, traj):
+def _reset_swapped(scene, spec, traj, settled_xy):
     env = scene.sim
     env.seed(scene.seed)
     env.reset()
@@ -50,7 +57,7 @@ def _reset_swapped(scene, spec, traj):
     qsize = len(env.sim.data.qpos)
     if initial.ndim != 1 or initial.size < 1 + qsize or not np.isfinite(initial).all():
         raise ValueError("Malformed flattened initial state")
-    expected = _swapped(initial, 1 + indices)
+    expected = _swapped(initial, 1 + indices, settled_xy)
     env.set_init_state(expected.copy())
     if (not np.allclose(env.get_sim_state(), expected, rtol=0, atol=1e-12)
             or not np.allclose(env.sim.data.qpos, expected[1:1+qsize], rtol=0, atol=1e-12)):
@@ -79,7 +86,10 @@ def _compare(frame, original, indices, exchange, atol):
         return "swap_proprio"
     expected = original["goals"].copy()
     expected[exchange, :2] = expected[exchange[::-1], :2]
-    if not np.allclose(frame["label_evidence/object_positions"][indices], expected, rtol=0, atol=atol):
+    actual = frame["label_evidence/object_positions"][indices]
+    if not np.allclose(actual, expected, rtol=0, atol=atol):
+        print(f"swap_layout_drift: actual minus expected XYZ (mm) in candidate order "
+              f"{np.round(1000 * (actual - expected), 6).tolist()} tolerance={1000 * atol:g} mm")
         return "swap_layout_drift"
     for key in ("image", "wrist_image"):
         if frame[key].shape != original[key].shape or frame[key].dtype != np.uint8:
@@ -100,14 +110,20 @@ def capture_swap(scene, spec, traj, starts, object_ids, atol):
         raise ValueError("Expected Object02 candidates")
     # capture verifies all recorded actions, the reset identity, the raw
     # observation hash and the stepwise original EEF history.
-    originals = capture(scene, spec, traj, starts, object_ids, atol)
+    # Even if the caller only scores later windows, calibrate at step zero
+    # before any policy action can move an object. Never score an extra window.
+    query_starts = starts if starts[0] == 0 else [0] + starts
+    originals = capture(scene, spec, traj, query_starts, object_ids, atol)
+    exchange = [object_ids.index(name) for name in _SWAP]
+    settled_xy = originals[0]["goals"][exchange, :2]
+    if starts[0] != 0:
+        originals = originals[1:]
     env = scene.sim
-    obs, reason = _reset_swapped(scene, spec, traj)
+    obs, reason = _reset_swapped(scene, spec, traj, settled_xy)
     if reason:
         return [dict(skip_reason=reason) for _ in starts]
     reader = SimulatorReader(env, Args(resize_size=224), scene.main.image_tools, scene.main._quat2axisangle)
     indices = [reader.object_names.index(name) for name in object_ids]
-    exchange = [object_ids.index(name) for name in _SWAP]
     rows, t = [], 0
     for start, original in zip(starts, originals):
         while t < start + 5:

@@ -236,6 +236,9 @@ def prepare_cache(args, plan, calibration, episodes, capture):
     print(f"{args.stage}: baseline states={args.n} cached={cached} windows={count} "
           f"prompt encodings={count * 3} skipped={dict(skipped)}")
     if not count:
+        if plan.get("swap_xy"):
+            raise ValueError(f"No valid paired swap windows. Rejections: {dict(skipped)}. "
+                             f"Check the cache in {root} and per-window diagnostics before scoring.")
         raise ValueError("No complete pre-close windows in the selected range")
 
 
