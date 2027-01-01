@@ -109,6 +109,21 @@ object02_axes --n 50 --rerun-old-xyz
 
 全量结果位于 `outputs/pick_scorer/cf19_v1_e2_l1/object02_full_axes_s5_seed7/reports/n50/`。历史记录、缺少历史记录和重新实测分别写入 `archive/`、`missing/` 和 `repeated/`。使用相同命令追加 `--summary-only` 可重新核验、汇总。查看 `summary.json` 中首次抓对率、Following、未抓起比例和配对得失。维度效应为同一模型的 XYZ 减 XY，交互项为 CF19 维度效应减 V3 维度效应。`paired.csv` 逐初态记录实际抓起的物体、首次闭爪步数（从 1 开始）和执行第 30 步后的末端高度（毫米）。两版 Full 的差异包括训练数据及训练过程，不能单独归因于数据量。
 
+### Object02 的 XY Aligned 权重做 XYZ 引导
+
+在原先运行 `cf19_dev` 和 `s5_probe --n 50` 的 Ubuntu 仓库执行。保留两者的批次记录和原始日志，端口 8019 留空。只补跑 Aligned XYZ，使用同一份 CF19 Aligned 权重、同样的初态、指令和采样键。无需重训，不读取旧版 V3 日志，也不更改 Full 结果或正式测试参数。
+
+```bash
+source pick_scorer/cf19_commands.bash
+object02_axes --aligned --n 50 --dry-run
+object02_axes --aligned --n 5
+object02_axes --aligned --n 50
+```
+
+预检在启动策略前核对权重哈希、XY 监督设置、初态和对照组。每批 5 条，试跑计入全量。中断后重复同一命令。查看 `$CF19_RUN/object02_aligned_axes_s5_seed7/reports/n50/` 的 `summary.json` 和 `paired.csv`。重新汇总可执行 `object02_axes --aligned --n 50 --summary-only`。
+
+比较 `aligned_xy` 和 `aligned_xyz` 的首次抓对、Following、未抓起、接触和抓取对象分布。若原始 XY 轨迹仍在，另报第 30 步高度和首次闭爪时刻的配对差。两组均使用强度 5、后半程引导、首次闭爪停止。XYZ 在五步的三个轴上一起归一化，会改变 XY 分量的实际强度。训练只对齐了 XY，结果仅用于评估同一权重切换推理维度的效果。
+
 ## 3. 十六个正式测试任务
 
 在锁定参数后运行。不要再据测试结果选参数、换模型或调整筛选规则。

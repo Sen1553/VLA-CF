@@ -1,8 +1,9 @@
-"""Object02 development ablation: two frozen Full scorers x XY/XYZ, S5.
+"""Object02 development ablation: XY/XYZ at S5 with frozen scorers.
 
 Use the original CF19 baseline and S5 XY receipts. Import historical V3 XYZ
 separately, or repeat it for a strict initial-image comparison. Only new
-rollouts are written. Run from the VLA-CF repository root.
+rollouts are written. With --aligned, reuse Aligned XY and run only Aligned
+XYZ with the same XY-trained weights. Run from the VLA-CF repository root.
 """
 import argparse
 from collections import Counter
@@ -19,14 +20,16 @@ from eval.cf19_s5_probe import RUN, SOURCE, DEST as PROBE
 TASK = "object02"
 OLD = RUN.parent / "hybrid_v3_full/full/best.npz"
 NEW = RUN / "full_seed7/best.npz"
+ALIGNED = RUN / "aligned_xy_full_approach_w010_seed7/best.npz"
 DEST = RUN / "object02_full_axes_s5_seed7"
+ALIGNED_DEST = RUN / "object02_aligned_axes_s5_seed7"
 HISTORY = Path("rollouts/pi05/xyz_unit_s5_t0.5_n10_k5_seed7_close/"
                "object02-guided-i000-049-20261221211635045484")
 OLD_SHA = "7af03251d12c017dbfb55ab0f445d4ed690d9d44c496d2d430334329cfdd3047"
 ORDER = ("baseline", "v3_xy", "v3_xyz", "cf19_xy", "cf19_xyz")
 
 
-def make_plan(old, new):
+def source_plans():
     dev = cf.read_json(SOURCE / "plan.json")
     probe = cf.read_json(PROBE / "probe.json")
     spec = dev["tasks"][TASK]
@@ -40,6 +43,33 @@ def make_plan(old, new):
             or spec["role"] != "online_dev" or spec["target"] != "butter_1"
             or spec != dict(local, bddl=hashlib.sha256(normalized.encode()).hexdigest())):
         raise ValueError("Check original CF19 development plan, S5 probe and Object02 catalog")
+    return dev, probe
+
+
+def make_aligned_plan():
+    dev, probe = source_plans()
+    original = dev["models"]["aligned"]
+    sha = cf.file_sha256(ALIGNED)
+    if sha != original["sha"]:
+        raise ValueError("Aligned checkpoint differs from the S5 XY control")
+    meta = cf.load_checkpoint(ALIGNED)[2]
+    cfg = meta["model_config"]
+    alignment = meta["training_config"].get("gradient_alignment", {})
+    if (alignment.get("axes") != "xy" or alignment.get("weight", 0) <= 0
+            or cfg["state_mode"] != "none" or cfg["action_mode"] != "full" or cfg["horizon"] != 5
+            or meta["encoder"]["config_name"] != "pi05_libero"
+            or meta["epoch"] != original["epoch"] or meta["preferences_fingerprint"] != dev["fingerprint"]):
+        raise ValueError("Expected the original CF19 XY Aligned scorer with no state input")
+    plan = dict(schema="object02_aligned_axes_v1", tasks={TASK: dev["tasks"][TASK]},
+                models={"aligned": dict(original, path=ALIGNED.as_posix())},
+                preferences_dir=None, seed=7, probe_digest=cf.digest(probe),
+                training_axes=alignment["axes"], control_axes="xy", guidance_axes="xyz")
+    return plan, dev, probe
+
+
+def make_plan(old, new):
+    dev, probe = source_plans()
+    spec = dev["tasks"][TASK]
     models = {}
     for name, path, sha in (("v3", old, OLD_SHA), ("cf19", new, dev["models"]["full"]["sha"])):
         if cf.file_sha256(path) != sha:
@@ -83,10 +113,11 @@ def check_rows(rows, baseline, *, legacy=False):
             raise ValueError("Expected valid, fully evaluated Object02 trials")
 
 
-def references(dev, probe, n):
+def references(dev, probe, n, aligned=False):
     result = {}
+    xy = ("aligned_xy", "aligned_s5_h0") if aligned else ("cf19_xy", "full_s5_h0")
     for arm, source, original, label in (("baseline", SOURCE, dev, "baseline"),
-                                         ("cf19_xy", PROBE, probe, "full_s5_h0")):
+                                         (xy[0], PROBE, probe, xy[1])):
         rows = []
         for j in cf.schedule(original, "dev", original["choices"]):
             if j["task"] != TASK or j["arm"] != label or j["start"] >= n:
@@ -104,7 +135,9 @@ def references(dev, probe, n):
                     raise ValueError("Original rollout and receipt differ: " + str(directory))
                 batch = measured
             rows.extend(dict(r, arm=arm) for r in batch)
-        if [r["init"] for r in rows] != list(range(n)) or len({r["group"] for r in rows}) != n:
+        if ([r["init"] for r in rows] != list(range(n)) or len({r["group"] for r in rows}) != n
+                or any(r["prompt"] != dev["tasks"][TASK]["prompt"]
+                       or r["target"] != dev["tasks"][TASK]["target"] for r in rows)):
             raise ValueError("Incomplete development reference: " + label)
         result[arm] = rows
         check_rows(rows, result["baseline"])
@@ -175,22 +208,33 @@ def contrast(a, b):
 
 def report(root, plan, groups, origin):
     n = len(groups["baseline"])
+    aligned = "aligned" in plan["models"]
+    order = ("baseline", "aligned_xy", "aligned_xyz") if aligned else ORDER
+    if aligned and set(groups) != set(order):
+        raise ValueError("Expected matching baseline, Aligned XY and Aligned XYZ")
     strict = all(r["observation"] for rows in groups.values() for r in rows)
-    out = root / "reports" / f"n{n:02d}" / origin
+    out = root / "reports" / f"n{n:02d}"
+    if not aligned:
+        out = out / origin
     out.mkdir(parents=True, exist_ok=True)
     stats, effects = {}, {}
-    print("Object02 Full    N    Pick   Following   NoPick    Touch")
-    for arm in ORDER:
+    title = "Aligned" if aligned else "Full"
+    print(f"Object02 {title:<7} N    Pick   Following   NoPick    Touch")
+    for arm in order:
         if arm not in groups:
             print(f"{arm:<14}  missing (use --rerun-old-xyz)")
             continue
         check_rows(groups[arm], groups["baseline"], legacy=arm == "v3_xyz" and origin == "archive")
         m = stats[arm] = metrics(groups[arm])
         print(f"{arm:<14} {n:3} {m['pick']:7.1%} {m['following']:10.1%} {m['no_pick']:8.1%} {m['touch']:8.1%}")
+    if aligned:
+        for arm in order:
+            print(arm, "first picks:", stats[arm]["picked"])
     if not strict:
         print("WARNING: historical XYZ lacks initial image hashes. Matched by reset, prompt and noise key only.")
-    for a, b in (("cf19_xy", "cf19_xyz"), ("v3_xy", "v3_xyz"),
-                 ("v3_xy", "cf19_xy"), ("v3_xyz", "cf19_xyz")):
+    comparisons = (("aligned_xy", "aligned_xyz"), ("baseline", "aligned_xyz")) if aligned else (
+        ("cf19_xy", "cf19_xyz"), ("v3_xy", "v3_xyz"), ("v3_xy", "cf19_xy"), ("v3_xyz", "cf19_xyz"))
+    for a, b in comparisons:
         if b not in groups or a not in groups:
             continue
         e = effects[a + "_to_" + b] = contrast(groups[a], groups[b])
@@ -208,9 +252,13 @@ def report(root, plan, groups, origin):
                      - effects["v3_xy_to_v3_xyz"][metric]["delta_pp"])
             interaction[metric] = delta
             print(f"XYZ minus XY, CF19 minus V3 | {metric} {delta:+.1f} pp")
-    payload = dict(plan=plan, old_xyz_source=origin, all_available_images_verified=strict,
-                   axes_effect_cf19_minus_v3_pp=interaction,
-                   complete_2x2=len(stats) == 5, rates=stats, comparisons=effects)
+    payload = dict(plan=plan, all_available_images_verified=strict, rates=stats, comparisons=effects)
+    if aligned:
+        if not effects["aligned_xy_to_aligned_xyz"]["z30_mm"]["n"]:
+            print("XY height comparison unavailable. Keep the original S5 rollouts to compare motion.")
+    else:
+        payload.update(old_xyz_source=origin, axes_effect_cf19_minus_v3_pp=interaction,
+                       complete_2x2=len(stats) == 5)
     cf.write_json(out / "summary.json", payload)
     fields = ("picked", "pick", "success", "touch", "close_step", "z30_mm", "observation", "directory")
     _write_csv(out / "paired.csv", [
@@ -223,13 +271,15 @@ def report(root, plan, groups, origin):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--old", type=Path, default=OLD)
-    parser.add_argument("--new", type=Path, default=NEW)
-    parser.add_argument("--work-dir", type=Path, default=DEST)
+    parser.add_argument("--old", type=Path)
+    parser.add_argument("--new", type=Path)
+    parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--n", type=int, choices=range(5, 51, 5), default=50)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--summary-only", action="store_true")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--aligned", action="store_true",
+                      help="Run only CF19 Aligned XYZ, reusing the XY-trained S5 checkpoint and XY results")
     mode.add_argument("--legacy-dir", type=Path, help="Old XYZ guided i000-049 directory")
     mode.add_argument("--rerun-old-xyz", action="store_true", help="Add a fresh V3 XYZ arm with image hashes")
     parser.add_argument("--policy-python", type=Path, default=Path("openpi-cf/.venv/bin/python"))
@@ -239,20 +289,25 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 0 < args.port < 65536 or not math.isfinite(args.pause) or args.pause < 0:
         parser.error("Invalid port or batch pause")
-    root, n = args.work_dir, args.n
-    plan, dev, probe = make_plan(args.old, args.new)
+    if args.aligned and (args.old or args.new):
+        parser.error("--old and --new select Full checkpoints only")
+    root = args.work_dir or (ALIGNED_DEST if args.aligned else DEST)
+    n = args.n
+    plan, dev, probe = make_aligned_plan() if args.aligned else make_plan(args.old or OLD, args.new or NEW)
     manifest = root / "plan.json"
     if manifest.exists():
         if cf.read_json(manifest) != plan:
             raise ValueError("Different plan in " + str(root))
     elif root.exists() and any(root.iterdir()):
         raise ValueError("Expected a fresh output directory or an existing axes plan")
-    groups = references(dev, probe, n)
+    groups = references(dev, probe, n, args.aligned)
     base = groups["baseline"]
     arms = ["cf19_xyz", "v3_xy"]
     legacy = args.legacy_dir or HISTORY
     origin = "missing"
-    if args.rerun_old_xyz:
+    if args.aligned:
+        arms = ["aligned_xyz"]
+    elif args.rerun_old_xyz:
         arms.append("v3_xyz")
         origin = "repeated"
     elif args.legacy_dir or (legacy / "run_config.json").is_file():
@@ -272,8 +327,13 @@ def main(argv=None):
                 check_rows(rows, base[start:start+5])
             else:
                 todo.append(j)
-    print("V3 epoch", plan["models"]["v3"]["epoch"], "| CF19 epoch", plan["models"]["cf19"]["epoch"],
-          "| XYZ reference:", origin, "| remaining:", len(todo), "batches,", 5 * len(todo), "episodes")
+    if args.aligned:
+        print("CF19 Aligned epoch", plan["models"]["aligned"]["epoch"],
+              "| trained XY only, guiding XYZ | S5 unit first_close | paired controls:", n,
+              "| remaining:", len(todo), "batches,", 5 * len(todo), "episodes", flush=True)
+    else:
+        print("V3 epoch", plan["models"]["v3"]["epoch"], "| CF19 epoch", plan["models"]["cf19"]["epoch"],
+              "| XYZ reference:", origin, "| remaining:", len(todo), "batches,", 5 * len(todo), "episodes")
     if args.dry_run:
         return
     if todo:
