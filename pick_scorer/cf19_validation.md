@@ -124,6 +124,30 @@ object02_axes --aligned --n 50
 
 比较 `aligned_xy` 和 `aligned_xyz` 的首次抓对、Following、未抓起、接触和抓取对象分布。若原始 XY 轨迹仍在，另报第 30 步高度和首次闭爪时刻的配对差。两组均使用强度 5、后半程引导、首次闭爪停止。XYZ 在五步的三个轴上一起归一化，会改变 XY 分量的实际强度。训练只对齐了 XY，结果仅用于评估同一权重切换推理维度的效果。
 
+### Object02 固定画面和动作，切换三条指令
+
+在保留原始 `cf19_dev` 轨迹的 Ubuntu 仓库运行。无需启动策略服务。先释放其他模型占用的显存。
+
+```bash
+source pick_scorer/cf19_commands.bash
+object02_gradients check --n 50
+object02_gradients run --n 5
+object02_gradients run --n 50
+object02_gradients summary --n 50
+```
+
+`check` 核对开发集基线的批次回执、原始轨迹、Full 和 Aligned 权重及训练用 XY 雅可比矩阵，不启动渲染器或模型。若缺少原始轨迹，请从原实验目录恢复对应的 `rollouts` 子目录。仅有汇总 CSV 无法还原动作。
+
+`run` 串行执行 `prepare` 和 `score`。前者在 LIBERO 回放已执行的基线动作，核对初始观测哈希及逐步末端位置，默认逐坐标误差容限为 0.00001 米。默认窗口从第 0、15、30 步开始，步数从 0 起算，排除预热。只保留首次闭爪前完整执行且 XYZ 控制量绝对值不超过 1 的五步查询。后者载入一次冻结的 π0.5 编码器，每个窗口分别替换 butter、cream cheese、tomato sauce，两个评分头共享同一指令下的视觉语言特征。模型不接收物体位置或未来末端位置。按初态缓存，试跑的 5 个初态计入 50 个。中断后重跑同一命令即可。更改 `--starts` 或 `--atol` 时指定新的 `--work-dir`。
+
+报告在 `$CF19_RUN/object02_prompt_gradients_v1/reports/n50/`。可单独用 `summary` 从已保存的分数和梯度重新统计。
+
+- `summary.json` 按模型汇总，并在 `by_step` 中按窗口起点分组。矩阵每行对应输入指令，每列对应从五步末端指向该物体的方向经训练时的 J 转置映射后的参考方向。
+- `per_prompt.csv` 记录每条指令的分数、原始五步 XY 梯度范数和三个余弦值。`gap` 为自身目标余弦减去最高的其他目标余弦。`own_win` 要求自身余弦为正且优势超过 1e-6。
+- `swaps.csv` 中 `grad_cos` 和 `reference_cos` 分别衡量两条指令的梯度相似度与两目标的参考方向相似度。`both_win` 要求两条指令各自的投影为正，并分别比对方目标高出 1e-6 以上。零向量的余弦记为空，不参与均值，胜率分母仍包括这些窗口。
+
+这是开发任务上对干净动作的局部诊断。不同起点可能来自同一初态，窗口数不能当成独立轨迹数。该实验不运行 Flow Matching 在线引导，也不直接测量 Following。
+
 ## 3. 十六个正式测试任务
 
 在锁定参数后运行。不要再据测试结果选参数、换模型或调整筛选规则。

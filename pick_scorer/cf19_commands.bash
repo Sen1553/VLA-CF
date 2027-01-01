@@ -128,6 +128,20 @@ object02_axes() {
   nice -n 10 "$CF19_LAB" -X faulthandler -u -m eval.object02_axes \
     --pi "$CF19_PI" --policy-python "$CF19_PY" --port "$CF19_PORT" "$@"
 }
+object02_gradients() {
+  _cf19_root || return
+  local stage="${1:-run}"
+  if (( $# )); then shift; fi
+  case "$stage" in
+    run) object02_gradients prepare "$@" && object02_gradients score "$@" ;;
+    score)
+      PYTHONPATH="$CF19_ROOT/openpi-cf/src:$CF19_ROOT/openpi-cf/packages/openpi-client/src:$PYTHONPATH" \
+        nice -n 10 "$CF19_PY" -X faulthandler -u -m eval.object02_gradients score --pi "$CF19_PI" "$@" ;;
+    check|prepare|summary)
+      nice -n 10 "$CF19_LAB" -X faulthandler -u -m eval.object02_gradients "$stage" --pi "$CF19_PI" "$@" ;;
+    *) echo 'Use object02_gradients check|prepare|score|run|summary [--n 5|50]' >&2; return 2 ;;
+  esac
+}
 cf19_select() { _cf19_online_cmd select; }
 cf19_test() { _cf19_rollouts test "$@"; }
 cf19_summary() { _cf19_online_cmd summary; }
