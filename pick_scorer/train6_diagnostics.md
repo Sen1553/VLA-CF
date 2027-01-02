@@ -88,3 +88,21 @@ train6_oracle --summary-only
 - 先对比同强度 S3 各方法的 Pick、Following、NoPick。再比较 Oracle S3、S5、S7，检查增强引导是否增加未抓取。
 - `gain_mm` 是关闭引导与实际引导两条局部分支的终点距离差，`progress_mm` 是从窗口起点到实际终点的接近量。两者均以查询时目标位置为准。实际执行不足 5 步的窗口留空。
 - `live_xy_over_1` 和 `base_xy_over_1` 统计共同前缀中任一 XY 分量绝对值超过 1 的动作步数。保留原始控制，便于排查高强度下的越界情况。
+
+## 实验四 · Aligned 与 C-last 的 S5、S7 配对评估
+
+在跑完 Train6 S3 和 Oracle 的同一台 Ubuntu 主机、同一仓库目录执行。保留原始权重、索引、校准文件以及 `train6_s3_h0_seed7`、`train6_oracle_xy_v1` 对应的批次记录和 `rollouts/` 轨迹。保持此前的 `CF19_PI` 和 `LROOT` 路径。服务自动串行启动。
+
+```bash
+cd ~/data/new_python_project/CRL_Project/VLA-CF
+source pick_scorer/train6_diagnostics.bash
+train6_strengths --dry-run
+time train6_strengths
+train6_strengths --summary-only
+```
+
+首次预检应显示 `controls 90 | pending batches 12 | new episodes 60`。每批 5 条，Spatial05 使用 4–8，OOD11 使用 0–4，Spatial02 使用 12–16。每个强度先运行 Aligned，再运行 C-last。保持 seed 7、XY 单位范数、10 次去噪的后半程、每次执行 5 步、首次闭爪停止。新轨迹使用常规 Scorer，Oracle 仅作为单独标明的历史参考。
+
+可先运行 `time train6_strengths --strengths 5` 完成 30 条并查看 S3/S5 汇总，再运行 `time train6_strengths` 补齐剩余 30 条并生成完整汇总。中断后重复原命令，已核验批次会跳过，未完成批次重新执行。仅查看部分结果时使用相同的 `--strengths 5` 或 `--strengths 7` 加上 `--summary-only`。
+
+完整报告位于 `$LROOT/train6_strengths_xy_v1/reports/n05/`，单独强度报告位于 `n05_s5/` 或 `n05_s7/`。查看 `summary.json` 的同强度对照和逐档强度变化、`by_task.csv` 的分任务结果、`episodes.csv` 的逐初态结果。日志在 `$LROOT/logs/train6_strengths_*.log`，新增轨迹在 `rollouts/cf19_train6_strengths_*/`。这组训练初态诊断不参与开发集选参和正式测试。

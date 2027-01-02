@@ -56,14 +56,19 @@ _train6_dispatch() (
 train6_direction() { _train6_dispatch direction "$@"; }
 train6_swap()      { _train6_dispatch swap "$@"; }
 
-# Privileged XY control, isolated from the CF19 development and test runs.
-train6_oracle() (
+# Online diagnostics use one local server at a time and independent result trees.
+_train6_online() (
   set -o pipefail
+  local kind="$1"
+  shift
   _cf19_root || return
-  local log="$LROOT/logs/train6_oracle_$(date +%Y%m%d_%H%M%S)_${BASHPID}.log"
+  local log="$LROOT/logs/train6_${kind}_$(date +%Y%m%d_%H%M%S)_${BASHPID}.log"
   mkdir -p "$LROOT/logs" || return
   echo "Log $log"
-  nice -n 10 "$CF19_LAB" -X faulthandler -u -m eval.train6_oracle \
+  nice -n 10 "$CF19_LAB" -X faulthandler -u -m "eval.train6_$kind" \
     --work-dir "$LROOT" --pi "$CF19_PI" --policy-python "$CF19_PY" --port "$CF19_PORT" "$@" \
     2>&1 | tee -a "$log"
 )
+
+train6_oracle()    { _train6_online oracle "$@"; }
+train6_strengths() { _train6_online strengths "$@"; }
