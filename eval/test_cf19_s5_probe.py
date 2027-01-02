@@ -73,6 +73,48 @@ class StrengthFiveProbeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "selection"):
             probe.load_prior(5)
 
+    def test_layout_s5_only_last_reuses_s3_and_resumes(self):
+        args = ["--work-dir", str(probe.DEST), "--policy-python", "py", "--pi", "pi", "--strength", "5"]
+        src = cf.read_json(probe.SOURCE/"plan.json")
+        summary = cf.read_json(probe.SOURCE/"dev/summary.json")
+        summary["overall"]["aligned_s3_h0"]["pick"] = .5
+        cf.write_json(probe.SOURCE/"dev/summary.json", summary)
+        cf.write_json(probe.SOURCE/"selection.json", cf.selection(src, summary))
+        models = {"C_last": dict(epoch=16, path="C/last.npz", sha="last")}
+        old, dest = (probe.DEST / f"online_s{s}_h0_seed7" for s in (3, 5))
+        with patch.object(layout, "check_models", return_value=models), patch.object(probe, "run_jobs") as run, \
+                redirect_stdout(io.StringIO()) as output:
+            s3, controls, _ = layout.prepare(probe.DEST, 10, "last")
+            old.mkdir(parents=True)
+            cf.write_json(old/"probe.json", s3)
+            for j in controls:
+                self.save(old, s3, j)
+            layout.main(args + ["--dry-run"])
+            self.assertIn("new episodes: 25", output.getvalue())
+            self.assertFalse(dest.exists())
+            plan, jobs, base = layout.prepare_last_s5(probe.DEST, 5)
+            self.assertEqual(len(base), 75)
+            self.assertEqual({r["arm"] for r in base}, set(layout.REFS + ("C_last_s3_h0",)))
+            self.assertEqual(len(jobs), 5)
+            self.assertEqual({j["task"] for j in jobs}, {j["task"] for j in controls})
+            for job in jobs:
+                self.assertEqual((job["model"], job["strength"], job["cap"], job["arm"]),
+                                 ("C_last", 5., 0, "C_last_s5_h0"))
+                self.assertIn("C/last.npz", cf.server_args("py", "pi", dict(plan, preferences_dir=None), job, 8019))
+                self.save(dest, plan, job)
+            cf.write_json(dest/"probe.json", plan)
+            with patch.object(cf, "verify_batch", side_effect=lambda _, p, j, **kw: cf.read_batch(dest, "dev", p, j)):
+                layout.main(args + ["--summary-only"])
+            result = cf.read_json(dest/"reports/n05/following.json")
+            self.assertEqual(result["paired"]["C_last_s3_h0_to_C_last_s5_h0"]["losses"], 25)
+            layout.main(args + ["--n", "10", "--dry-run"])
+            self.assertIn("reused controls: 150 | new episodes: 25", output.getvalue())
+            self.assertEqual(cf.read_json(old/"probe.json"), s3)
+            cf.write_json(old/"probe.json", dict(s3, seed=8))
+            with self.assertRaisesRegex(ValueError, "S3 plan"):
+                layout.main(args + ["--dry-run"])
+            run.assert_not_called()
+
     def test_layout_s3_development_only_and_incremental_reports(self):
         args = ["--work-dir", str(probe.DEST), "--policy-python", "py", "--pi", "pi"]
         with self.assertRaisesRegex(ValueError, "S3"):

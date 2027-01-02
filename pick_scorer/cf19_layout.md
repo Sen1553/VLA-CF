@@ -170,3 +170,15 @@ layout_s3 --n 50 --summary-only
 每个任务使用前 N 个初态，按 5 条一批串行。首次试跑新增 50 条，全量再补 450 条。中断后原命令可续跑，保留已校验的批次以及对应的 rollouts。仅运行一个权重可加 `--only best` 或 `--only last`，再去掉该选项复用已完成的批次并得到联合对比。不要并行执行。该实验不更改正式测试的配置或结果。
 
 结果写入 `$LROOT/online_s3_h0_seed7/reports/n50`，试跑为 `n05`，单权重报告带 `_best` 或 `_last`。查看 `summary.json`、`by_task.csv` 和 `episodes.csv`。其中 success 为 Following。另存 `following.json` 记录逐初态配对的成功增减数量，以及排除 Spatial10 后四个任务的平均 Following，后者只作诊断。主要结果按原开发集的场景宏平均汇报。
+
+## 8　单独试跑 C-last 强度 5
+
+沿用上节的五个开发任务、权重、初态、噪声键、XY 单位范数和首次闭爪停止。保留原开发集和布局 S3 的计划与批次记录。只新增 C-last S5，脚本复用 Baseline、原 Aligned S3 和 C-last S3，并核对模型身份和配对初态。
+
+```bash
+source pick_scorer/cf19_layout.bash
+layout_s5 --n 5 --dry-run
+layout_s5 --n 5
+```
+
+每个任务前 5 个初态共新增 25 条。报告写到 `$LROOT/online_s5_h0_seed7/reports/n05`。查看 `following.json` 的 `C_last_s3_h0_to_C_last_s5_h0` 和 `by_task.csv` 的 success、pick、no_pick。仅重新汇总用 `layout_s5 --n 5 --summary-only`。扩至每任务 50 个初态使用 `layout_s5 --n 50`，已完成的 25 条会复用。保持单进程串行运行，中断后重复原命令即可继续。

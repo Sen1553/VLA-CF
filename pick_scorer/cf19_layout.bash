@@ -80,8 +80,12 @@ layout_eval() {
 layout_probe() {
   _layout_openpi eval.cf19_layout_probe --pi "$CF19_PI" --work-dir "$LROOT" "$@"
 }
-layout_s3() {
+_layout_online() {
   _cf19_root || return
+  local strength="$1"
+  shift
   nice -n 10 "$CF19_LAB" -X faulthandler -u -m eval.cf19_layout_online \
-    --work-dir "$LROOT" --pi "$CF19_PI" --policy-python "$CF19_PY" --port "$CF19_PORT" "$@"
+    --work-dir "$LROOT" --pi "$CF19_PI" --policy-python "$CF19_PY" --port "$CF19_PORT" "$@" --strength "$strength"
 }
+layout_s3() { _layout_online 3 "$@"; }
+layout_s5() { _layout_online 5 "$@"; }
