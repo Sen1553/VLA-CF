@@ -40,7 +40,7 @@ def _check_mode(axes, normalization):
 
 
 def _flow_direction(x, velocity, time, *, gradient, offset, scale, strength, max_time,
-                    axes="xy", normalization="unit"):
+                    axes="xy", normalization="unit", gradient_observer=None):
     """Correct the first five controls in policy coordinates during late flow steps."""
     import jax
     import jax.numpy as jnp
@@ -55,7 +55,12 @@ def _flow_direction(x, velocity, time, *, gradient, offset, scale, strength, max
         raw = estimate * scale[:5] + offset[:5]
         # Project and apply the action-transform chain rule before taking one
         # L2 norm per observation over the active controls and axes together.
-        grad = gradient(raw)[:, :, :width].astype(jnp.float32) * scale[:5, :width]
+        raw_grad = gradient(raw)[:, :, :width].astype(jnp.float32)
+        if gradient_observer is not None:
+            # Offline diagnostics only. Observe the raw score derivative at
+            # the clean estimate, before the chain rule and normalization.
+            jax.debug.callback(gradient_observer, time, raw_grad, ordered=True)
+        grad = raw_grad * scale[:5, :width]
         norm = jnp.linalg.norm(grad, axis=(1, 2), keepdims=True)
         # Unit mode keeps vanishing gradients at zero. Capped mode preserves
         # the magnitude of gradients smaller than one for older experiments.
@@ -70,7 +75,8 @@ class GuidedPickPolicy:
     """Share the policy's single instruction-conditioned prefix with the scorer."""
 
     def __init__(self, preferences_dir, checkpoint_dir, checkpoint, *, scene_id=None,
-                 strength=0.1, max_time=0.5, seed=0, axes="xy", normalization="unit"):
+                 strength=0.1, max_time=0.5, seed=0, axes="xy", normalization="unit",
+                 gradient_observer=None):
         _check_mode(axes, normalization)
         if (not np.isfinite([strength, max_time]).all() or strength < 0
                 or not 0.1 <= max_time <= 1.0 or seed < 0):
@@ -122,7 +128,8 @@ class GuidedPickPolicy:
 
                 return lambda x, v, t: _flow_direction(
                     x, v, t, gradient=gradient, offset=offset, scale=scale, strength=strength,
-                    max_time=max_time, axes=axes, normalization=normalization)
+                    max_time=max_time, axes=axes, normalization=normalization,
+                    gradient_observer=gradient_observer)
 
             return module.sample_actions(rng, obs, guidance_factory=prepare)
 

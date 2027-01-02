@@ -170,7 +170,7 @@ def prepare(args):
     prepare_cache(args, plan, calibration, baseline(dev, args.n), capture)
 
 
-def prepare_cache(args, plan, calibration, episodes, capture):
+def prepare_cache(args, plan, calibration, episodes, capture, *, paired=False):
     """Stream verified episodes to disk. Only a physical intervention may omit extra rows."""
     from eval.collect_pick_data import _check_linux_host
     from eval.object02_fixed_replay import open_scene
@@ -233,9 +233,11 @@ def prepare_cache(args, plan, calibration, episodes, capture):
                 temp.replace(frame)
                 sha = file_sha256(frame)
             _save(meta, dict(record, starts=starts, skipped=omit, sha=sha))
+    encodings = count * len(plan["prompts"]) * (2 if paired else 1)
     print(f"{args.stage}: baseline states={args.n} cached={cached} windows={count} "
-          f"prompt encodings={count * 3} skipped={dict(skipped)}")
-    if not count:
+          f"prompt encodings={encodings} skipped={dict(skipped)}")
+    # A multi-task paired diagnostic includes zero-coverage tasks in its report.
+    if not count and not paired:
         if plan.get("swap_xy"):
             raise ValueError(f"No valid paired swap windows. Rejections: {dict(skipped)}. "
                              f"Check the cache in {root} and per-window diagnostics before scoring.")

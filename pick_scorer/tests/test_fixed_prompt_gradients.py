@@ -76,6 +76,15 @@ class FixedPromptTests(unittest.TestCase):
             np.testing.assert_array_equal(result[name]["gradients"], expected[:, :, :2])
             np.testing.assert_allclose(result[name]["scores"], (expected * self.window["actions"]).sum((1, 2)))
 
+    def test_two_target_binding_without_padding_or_changing_three_prompt_contract(self):
+        adapter = self.adapter()
+        with self.assertRaises(ValueError):
+            adapter.score(self.window, self.prompts[:2])
+        result = adapter.score_prompts(self.window, self.prompts[:2])
+        self.assertEqual(len(self.inputs), 2)
+        self.assertEqual(result["aligned"]["gradients"].shape, (2, 5, 2))
+        self.assertEqual(result["full"]["scores"].shape, (2,))
+
     def test_bad_inputs_masks_and_nonfinite_head_outputs_are_rejected(self):
         adapter = self.adapter()
         for bad in (dict(actions=np.zeros((4, 7))), dict(actions=np.full((5, 7), np.nan)),

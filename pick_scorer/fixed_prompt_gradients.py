@@ -1,4 +1,4 @@
-"""Score three instructions at one recorded LIBERO observation and action window."""
+"""Score instructions at one recorded LIBERO observation and action window."""
 
 import numpy as np
 
@@ -75,9 +75,15 @@ class FixedPromptGradients:
 
         Preserve zero gradients. No flow scaling, clipping, gradient normalization or sampling.
         """
-        if (isinstance(prompts, str) or len(prompts) != 3
-                or any(not isinstance(p, str) or not p.strip() for p in prompts)):
+        if isinstance(prompts, str) or len(prompts) != 3:
             raise ValueError("Expected three nonempty instructions")
+        return self.score_prompts(window, prompts)
+
+    def score_prompts(self, window, prompts):
+        """Score any nonempty prompt set, e.g. two movable targets in a paired layout."""
+        if (isinstance(prompts, str) or not len(prompts)
+                or any(not isinstance(p, str) or not p.strip() for p in prompts)):
+            raise ValueError("Expected nonempty instructions")
         obs = {key: np.asarray(window[key]) for key in ("image", "wrist_image", "state")}
         for key in ("image", "wrist_image"):
             if obs[key].shape != (224, 224, 3) or obs[key].dtype != np.uint8:
@@ -89,7 +95,7 @@ class FixedPromptGradients:
             raise ValueError("Expected finite raw recorded actions [5,7]")
 
         state = np.zeros((1, 8), np.float32)
-        result = {name: dict(scores=np.empty(3, np.float32), gradients=np.empty((3, 5, 2), np.float32))
+        result = {name: dict(scores=np.empty(len(prompts), np.float32), gradients=np.empty((len(prompts), 5, 2), np.float32))
                   for name in self.scorers}
         for i, prompt in enumerate(prompts):
             context, mask = self.encoder.encode(dict(obs, prompt=prompt))
