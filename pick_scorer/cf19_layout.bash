@@ -89,3 +89,10 @@ _layout_online() {
 }
 layout_s3() { _layout_online 3 "$@"; }
 layout_s5() { _layout_online 5 "$@"; }
+
+# Six training tasks only. Independent of the dev/test schedulers.
+layout_train6() {
+  _cf19_root || return
+  nice -n 10 "$CF19_LAB" -X faulthandler -u -m eval.cf19_train_probe \
+    --work-dir "$LROOT" --pi "$CF19_PI" --policy-python "$CF19_PY" --port "$CF19_PORT" "$@"
+}
