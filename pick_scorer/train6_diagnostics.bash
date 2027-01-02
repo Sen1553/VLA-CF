@@ -55,3 +55,15 @@ _train6_dispatch() (
 
 train6_direction() { _train6_dispatch direction "$@"; }
 train6_swap()      { _train6_dispatch swap "$@"; }
+
+# Privileged XY control, isolated from the CF19 development and test runs.
+train6_oracle() (
+  set -o pipefail
+  _cf19_root || return
+  local log="$LROOT/logs/train6_oracle_$(date +%Y%m%d_%H%M%S)_${BASHPID}.log"
+  mkdir -p "$LROOT/logs" || return
+  echo "Log $log"
+  nice -n 10 "$CF19_LAB" -X faulthandler -u -m eval.train6_oracle \
+    --work-dir "$LROOT" --pi "$CF19_PI" --policy-python "$CF19_PY" --port "$CF19_PORT" "$@" \
+    2>&1 | tee -a "$log"
+)

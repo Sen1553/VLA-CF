@@ -217,9 +217,17 @@ def verify_batch(directory, plan, job, *, legacy=False, motion=False):
     axes = job.get("axes", "xy")
     settings = dict(guidance="direct_" + axes, guidance_axes=axes, guidance_normalization="unit",
                     guidance_strength=job["strength"], guidance_max_time=.5, guidance_rng="per_query_v1",
-                    scorer_state_mode="none", scorer_sha256=plan["models"][job["model"]]["sha"],
+                    scorer_state_mode="none", scorer_sha256=(None if job["model"] == "oracle"
+                                                             else plan["models"][job["model"]]["sha"]),
                     seed=plan["seed"], sampling_num_steps=10)
     server = cfg["server_metadata"]
+    if job["model"] == "oracle":
+        from eval.train6_oracle_client import check_metadata
+        check_metadata(plan, server)
+        expected["oracle_plan"] = plan["manifest"]
+        settings["guidance"] = "oracle_xy"
+    elif args.get("oracle_plan") is not None:
+        raise ValueError("Oracle rollouts cannot enter standard evaluation")
     if (any(args[k] != v for k, v in expected.items())
             or any(server[k] != v for k, v in settings.items())
             or server["training_config"] != "pi05_libero" or cfg["input_modality"] != "vision_language"
@@ -234,6 +242,10 @@ def verify_batch(directory, plan, job, *, legacy=False, motion=False):
 
 
 def server_args(py, pi, plan, job, port):
+    if job["model"] == "oracle":
+        return [str(py), "-u", "-m", "pick_scorer.serve_oracle", "--checkpoint-dir", str(pi),
+                "--jacobian-sha256", plan["jacobian_sha"], "--strength", str(job["strength"]),
+                "--seed", str(plan["seed"]), "--host", "127.0.0.1", "--port", str(port)]
     prefs = plan["preferences_dir"]
     return [str(py), "-u", "-m", "pick_scorer.serve_guided", "--checkpoint-dir", str(pi),
             "--checkpoint", plan["models"][job["model"]]["path"],
@@ -245,6 +257,8 @@ def server_args(py, pi, plan, job, port):
 
 def client_args(plan, job, port, name):
     spec = plan["tasks"][job["task"]]
+    identity = (["--args.oracle_plan", plan["manifest"]] if job["model"] == "oracle" else
+                ["--args.expected_scorer_sha256", plan["models"][job["model"]]["sha"]])
     return [sys.executable, "-X", "faulthandler", "-u", "-m", "eval.main_cf",
             "--args.host", "127.0.0.1", "--args.port", str(port),
             "--args.task_suite_name", spec["suite"], "--args.starting_task_id", str(spec["tid"]),
@@ -253,7 +267,7 @@ def client_args(plan, job, port, name):
             "--args.guidance_arm", "baseline" if job["arm"] == "baseline" else "guided",
             "--args.guidance_stop", "first_close", "--args.guidance_max_steps", str(job["cap"]),
             "--args.expected_guidance_strength", str(job["strength"]),
-            "--args.expected_scorer_sha256", plan["models"][job["model"]]["sha"],
+            *identity,
             "--args.seed", str(plan["seed"]), "--args.expected_modality", "vision_language",
             "--args.low_load", "--args.model_name", name]
 

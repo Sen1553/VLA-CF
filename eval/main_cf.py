@@ -60,6 +60,8 @@ class Args:
     guidance_max_steps: int = 0
     expected_guidance_strength: Optional[float] = None
     expected_scorer_sha256: Optional[str] = None
+    # Dedicated Train6 simulator diagnostic only. Ordinary evaluation never supplies geometry.
+    oracle_plan: Optional[str] = None
     # Pause between queries, check Linux memory/taint and use a single encoder thread.
     low_load: bool = False
     # Validate server-side masking; observations and prompts are not changed here.
@@ -233,6 +235,8 @@ def _log_task_outcomes(summary):
 
 
 def eval_libero(args: Args) -> Optional[Dict]:
+    if args.oracle_plan is not None and args.guidance_arm != "guided":
+        raise ValueError("Train6 Oracle requires an explicit guided arm")
     if args.guidance_arm == "paired":
         if __package__:
             from .online_pick_guidance import run_pair
@@ -298,6 +302,13 @@ def eval_libero(args: Args) -> Optional[Dict]:
             import online_pick_guidance as online
         online_arm = online.check_server(args, server_metadata, outcome_metrics_enabled)
         online_settings = online.effective_settings(server_metadata, args.guidance_stop, args.guidance_max_steps)
+    oracle = None
+    if args.oracle_plan is not None:
+        import sys
+        from eval.train6_oracle_client import Oracle
+        if online_arm != "guided":
+            raise ValueError("Expected the dedicated Oracle XY server")
+        oracle = Oracle(sys.modules[__name__], args, server_metadata)
     task_metadata = {}
     if outcome_metrics_enabled:
         task_metadata = _task_metrics.load_task_metadata(
@@ -594,6 +605,9 @@ def eval_libero(args: Args) -> Optional[Dict]:
                         if args.low_load:
                             time.sleep(0.25)
                             _check_linux_host()
+                        if oracle is not None and element["guidance_enabled"]:
+                            oracle.prepare(client, element, experiment, env, obs, task, selected_conditions,
+                                           initial_states[episode_idx], episode_idx, episode_trajectory)
                         action_chunk = client.infer(element)["actions"]
                         if experiment and (action_chunk.shape != (10, 7) or not np.isfinite(action_chunk).all()):
                             raise ValueError("Expected a finite (10, 7) pi05_libero action chunk")
@@ -826,6 +840,8 @@ def eval_libero(args: Args) -> Optional[Dict]:
             if outcome_metrics_enabled:
                 _log_task_outcomes(task_metric_summaries[task_bddl_file])
                 if episode_exception is not None and args.stop_on_error:
+                    if oracle is not None:
+                        oracle.close()
                     env.close()
                     raise episode_exception
             elif len(selected_conditions) > 0:
@@ -848,6 +864,8 @@ def eval_libero(args: Args) -> Optional[Dict]:
         logging.info(f"Final results for task: {task_segment}")
         if outcome_metrics_enabled:
             _log_task_outcomes(task_metrics.summary())
+            if oracle is not None:
+                oracle.close()
             env.close()
         elif len(selected_conditions) > 0:
             for cond in selected_conditions:
@@ -880,14 +898,17 @@ def eval_libero(args: Args) -> Optional[Dict]:
         return dict(directory=save_path, settings=online_settings, episodes=online_records)
 
 
-def _get_libero_env(task, resolution, seed):
+def _get_libero_env(task, resolution, seed, *, shadow=False):
     """Initializes and returns the LIBERO environment, along with the task description."""
     task_description = task.language
     task_bddl_file = pathlib.Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
     env_args = {"bddl_file_name": task_bddl_file, "camera_heights": resolution, "camera_widths": resolution}
     # If segmentation env is available and caller wants masking, prefer it. Fallback to OffScreenRenderEnv.
     # We infer intent from presence of camera_segmentations in args; this function is stateless otherwise.
-    if SegmentationRenderEnv is not None:
+    if shadow:
+        from libero.libero.envs.env_wrapper import ControlEnv
+        env = ControlEnv(use_camera_obs=False, has_offscreen_renderer=False, **env_args)
+    elif SegmentationRenderEnv is not None:
         try:
             env = SegmentationRenderEnv(camera_segmentations="instance", **env_args)  # type: ignore
         except Exception:

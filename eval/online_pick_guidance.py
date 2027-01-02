@@ -137,8 +137,11 @@ def check_server(args, server, outcome_metrics_enabled):
         arm = "guided" if server["guidance_strength"] > 0 else "baseline"
     if arm not in ("baseline", "guided"):
         raise ValueError("Choose auto, baseline, guided or paired for guidance_arm")
-    if arm == "guided" and not (server["guidance_strength"] > 0
-                                and server["guidance"] == "direct_" + server["guidance_axes"]):
+    oracle = getattr(args, "oracle_plan", None) is not None
+    if oracle != (server["guidance"] == "oracle_xy") or (oracle and args.guidance_arm != "guided"):
+        raise ValueError("Oracle XY requires the dedicated Train6 diagnostic and server")
+    mode = "oracle_xy" if oracle else "direct_" + server["guidance_axes"]
+    if arm == "guided" and not (server["guidance_strength"] > 0 and server["guidance"] == mode):
         raise ValueError("Guided evaluation requires a positive --strength on the server")
     return arm
 

@@ -65,3 +65,26 @@ train6_swap summary --n 5
 默认输出位于 `$LROOT/train6_swap_xy_v1/reports/n05/`。summary.json 的 requested 指标对应原任务指令，windows.csv 的 requested=True 是对应行。Both 表示梯度在换位前后都更偏向目标当时所在的位置且余弦为正。BothAll 要求目标两次都胜过所有露出的候选物。SameSite 表示两次都偏向同一个空间位置。NewGain 衡量换位后梯度对新位置余弦的增量。若参考方向变化很小，单独的高 GradCos 不足以诊断位置偏好。
 
 两项实验均为训练初态诊断。不同窗口来自同一轨迹，不能当成独立的成功率样本。
+
+## 实验三 · Oracle XY 在线诊断
+
+仅使用三个训练任务。Spatial05 取初态 4–8，OOD11 取 0–4，Spatial02 取 12–16。复用已核验的 Baseline、Aligned S3、C-last S3 共 45 条轨迹。Oracle 各强度每任务新增 5 条，合计 45 条。保留前两项诊断的输入文件，无需重新导出特征或训练。运行前先停止其他占用同一 GPU 或端口的服务。
+
+```bash
+cd ~/data/new_python_project/CRL_Project/VLA-CF
+source pick_scorer/train6_diagnostics.bash
+train6_oracle --dry-run
+train6_oracle --pilot
+train6_oracle
+train6_oracle --summary-only
+```
+
+预检查不启动仿真和 GPU。试跑 Spatial05 S3 的 5 条轨迹，通过后全量只补 40 条。也可先运行 `train6_oracle --strengths 3`，再运行不带选项的全量命令。程序自动启动本地服务，按强度串行运行。中断后重复执行，已核验的整批跳过，未完成批次重新运行。每个批次 5 条。仅汇总时加上与原命令相同的 `--pilot` 或 `--strengths` 选项。
+
+闭爪前每次重规划，先用当前观测和查询随机键生成未引导动作。在独立、无渲染的仿真环境中复原初态、预热和已执行的动作，核对当前仿真状态与末端位置，再执行未引导的前 5 步。以查询时真实物体中心与预演终点的 XY 差计算 `normalize(J.T @ delta_xy)`。该方向在本次查询的后 5 个去噪步保持固定。复用普通引导的动作反归一化链式法则、单位范数和随机键，第一次真正执行闭爪后清空队列并关闭引导。预演中的闭爪不改变主轨迹。Oracle 依赖仿真真值，只用于诊断，不计入正式评测，也不保证给出最佳抓取方向。
+
+报告在 `$LROOT/train6_oracle_xy_v1/reports/`。完整实验位于 `n05/`，试跑位于 `pilot/`，仅 S3 位于 `n05_s3/`。查看 `summary.json`、`episodes.csv`、`by_task.csv` 和 `queries.csv`。原始视频和轨迹在 `rollouts/cf19_oracle_*/`，命令日志在 `$LROOT/logs/`。
+
+- 先对比同强度 S3 各方法的 Pick、Following、NoPick。再比较 Oracle S3、S5、S7，检查增强引导是否增加未抓取。
+- `gain_mm` 是关闭引导与实际引导两条局部分支的终点距离差，`progress_mm` 是从窗口起点到实际终点的接近量。两者均以查询时目标位置为准。实际执行不足 5 步的窗口留空。
+- `live_xy_over_1` 和 `base_xy_over_1` 统计共同前缀中任一 XY 分量绝对值超过 1 的动作步数。保留原始控制，便于排查高强度下的越界情况。
