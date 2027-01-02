@@ -1,4 +1,4 @@
-"""CPU checks for per-episode aggregation and complete S7 query coverage."""
+"""CPU checks for per-episode aggregation and matched Train6 S3/S5/S7 coverage."""
 
 from contextlib import redirect_stdout
 import csv
@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from eval import train6_s7_metrics as phase
-from pick_scorer.common import read_json
+from pick_scorer.common import read_json, write_json
 
 
 PLAN = dict(strength=7, starts=None)
@@ -29,6 +29,59 @@ def episode(init, count, cosine, model="aligned"):
 
 
 class PhaseTest(unittest.TestCase):
+    def make_reports(self, root):
+        for s in phase.STRENGTHS:
+            schema = f"train6_direction_s{s}_xy_v1"
+            plan = dict(schema=schema, strength=s, starts=None, seed=7, trace=True, source="train",
+                        pi="pi05", calibration="cal", jacobian_sha="sha", matrix=[[1, 0]],
+                        models={"aligned": "base", "C_last": "last"})
+            if s > 3:
+                plan["sweep"] = "sweep"
+            episodes, windows = [], []
+            for task in phase.TASKS:
+                for m in phase.MODELS:
+                    e, rows = episode(phase.STARTS[task], count=5*s, cosine=s/10, model=m)
+                    for r in [e] + rows:
+                        r.update(task=task, arm=f"{m}_s{s}_h0")
+                    episodes.append(e)
+                    windows.extend(rows)
+            phase.report(root/schema/"reports/n01", plan, windows, [dict(step=0)], episodes)
+
+    def test_collect_validates_strength_and_resets_without_matching_lengths(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+            root = Path(tmp)
+            self.make_reports(root)
+            result = phase.collect(root, n=1)
+            self.assertEqual([v["paired_queries"] for v in result["inputs"].values()], [18, 30, 42])
+            dest = root/"train6_direction_strengths_xy_v1/reports/n01"
+            self.assertEqual(result, read_json(dest/"summary.json"))
+            phases = phase._csv(dest/"by_phase.csv")
+            self.assertEqual(len(phases), 54)
+            self.assertEqual([r["strength"] for r in phases[:9:3]], ["3", "5", "7"])
+            self.assertEqual([r["oracle_flow_episodes"] for r in phases[2:9:3]], ["0", "0", "1"])
+            src = root/"train6_direction_s5_xy_v1/reports/n01"
+            episodes = phase._csv(src/"episodes.csv")
+            episodes[0]["init"] = "999"
+            phase._write_csv(src/"episodes.csv", episodes)
+            with self.assertRaisesRegex(ValueError, "training resets"):
+                phase.collect(root, n=1)
+
+    def test_collect_rejects_mismatched_plans_and_stale_summary(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+            root = Path(tmp)
+            self.make_reports(root)
+            path = root/"train6_direction_s7_xy_v1/reports/n01/summary.json"
+            data = read_json(path)
+            for change in (dict(strength=5), dict(sweep="other"), dict(trace=False),
+                           dict(calibration="other"), dict(models={"aligned": "v2", "C_last": "last"})):
+                write_json(path, dict(data, plan=dict(data["plan"], **change)))
+                with self.assertRaises(ValueError):
+                    phase.collect(root, n=1)
+            data["by_phase"][0]["n"] += 1
+            write_json(path, data)
+            with self.assertRaisesRegex(ValueError, "Stale"):
+                phase.collect(root, n=1)
+
     def test_boundaries_and_unequal_episode_lengths(self):
         e1, a = episode(0, 35, 1.)
         e2, b = episode(1, 50, -1.)
@@ -73,7 +126,7 @@ class PhaseTest(unittest.TestCase):
                        dict(target="bowl"), dict(oracle_grad_cos=float("nan"))):
             with self.assertRaises(ValueError):
                 phase.by_phase(PLAN, [dict(rows[0], **update)] + rows[1:], [e])
-        for plan in (dict(PLAN, strength=3), dict(PLAN, starts=[0, 15, 30])):
+        for plan in (dict(starts=None), dict(PLAN, strength=3), dict(PLAN, starts=[0, 15, 30])):
             with self.assertRaises(ValueError):
                 phase.by_phase(plan, rows, [e])
         with self.assertRaises(ValueError):

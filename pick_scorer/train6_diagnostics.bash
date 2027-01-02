@@ -75,3 +75,66 @@ _train6_online() (
 train6_oracle()    { _train6_online oracle "$@"; }
 train6_strengths() { _train6_online strengths "$@"; }
 cf19_dev_s7()      { _train6_online dev_s7 "$@"; }
+
+# The dev sample size and the number of available Train6 states are independent.
+_cf19_strengths_step() {
+  local stage="$1" rc
+  shift
+  echo "========== $stage | $(date '+%F %T') =========="
+  time "$@" || {
+    rc=$?
+    echo "[$(date '+%F %T')] Failed: $stage (exit $rc). Log $log" >&2
+    return "$rc"
+  }
+}
+
+_cf19_strengths_series() {
+  local mode="$1" n="$2" s
+  local py=(nice -n 10 "$CF19_LAB" -X faulthandler -u -m)
+  local dev=("${py[@]}" eval.cf19_dev_strengths --work-dir "$LROOT" --n "$n")
+  local phases=("${py[@]}" eval.train6_s7_metrics --work-dir "$LROOT" --n 5)
+  if [[ $mode != summary ]]; then
+    if [[ $mode != phases ]]; then
+      _cf19_strengths_step 'Check dev S7' cf19_dev_s7 --n "$n" --dry-run || return
+      _cf19_strengths_step 'Check dev S3/S5/S7' "${dev[@]}" --dry-run || return
+    fi
+    if [[ $mode != dev ]]; then
+      for s in 3 5 7; do
+        _cf19_strengths_step "Check Train6 S$s" train6_direction check --strength "$s" --n 5 || return
+      done
+    fi
+    if [[ $mode == check ]]; then echo 'Preflight complete.'; return 0; fi
+  fi
+  if [[ $mode != phases ]]; then
+    if [[ $mode != summary ]]; then
+      _cf19_strengths_step 'Dev C-last S5' layout_s5 --n "$n" || return
+      _cf19_strengths_step 'Dev Aligned and C-last S7' cf19_dev_s7 --n "$n" || return
+    fi
+    _cf19_strengths_step 'Report dev S3/S5/S7' "${dev[@]}" || return
+  fi
+  if [[ $mode != dev ]]; then
+    if [[ $mode != summary ]]; then
+      for s in 3 5 7; do
+        _cf19_strengths_step "Train6 all queries S$s" train6_direction run --strength "$s" --n 5 || return
+      done
+    fi
+    _cf19_strengths_step 'Report Train6 S3/S5/S7' "${phases[@]}" || return
+  fi
+  echo "[$(date '+%F %T')] Completed $mode. Log $log"
+}
+
+cf19_strengths() (
+  set -o pipefail
+  _cf19_root || return
+  local mode="${1:-run}" n=10 log
+  if (( $# )); then shift; fi
+  if (( $# == 2 )) && [[ $1 == --n ]]; then n="$2"; shift 2; fi
+  if (( $# )) || [[ ! $mode =~ ^(check|run|dev|phases|summary)$ || ! $n =~ ^(5|10|15|20|25|30|35|40|45|50)$ ]]; then
+    echo "Usage: cf19_strengths {check|run|dev|phases|summary} [--n 10] (n applies to dev only)" >&2
+    return 2
+  fi
+  mkdir -p "$LROOT/logs" || return
+  log="$LROOT/logs/cf19_strengths_${mode}_$(date +%Y%m%d_%H%M%S)_${BASHPID}.log"
+  echo "Log $log"
+  _cf19_strengths_series "$mode" "$n" 2>&1 | tee -a "$log"
+)

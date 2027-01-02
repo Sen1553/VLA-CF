@@ -1,5 +1,36 @@
 # CF19 训练初态上的引导与换位诊断
 
+## 串行运行 S3、S5、S7 两项实验
+
+在之前运行开发集和 Train6 的 Ubuntu 仓库使用同一套权重、初态和日志。若策略目录自定义，请沿用原来的 `CF19_PI`。脚本按阶段启动并退出本地服务，不需要预先打开策略服务。
+
+```bash
+cd ~/data/new_python_project/CRL_Project/VLA-CF
+git pull --ff-only origin main
+source pick_scorer/train6_diagnostics.bash
+cf19_strengths check --n 10
+time cf19_strengths run --n 10
+```
+
+`check` 仅核验输入、统计缺失批次。查看 `Dev S3/S5/S7` 行得到实验一的总新增条数，单独的 S7 行仅统计 S7。若已有 Baseline、两模型 S3、Aligned S5 和每任务前 5 条 C-last S5，则新增 125 条。保留原开发集锁定文件、S3 和 S5 批次凭证、C-best 和 C-last 权重。若报告缺少 Aligned S5 历史凭证，先核对 `probe_s5_h0_seed7/online` 的 `probe.json` 和 `dev/batches/aligned_s5_h0`。只复制汇总 CSV 无法核验原始批次。
+
+`run` 自带预检，依次执行以下步骤。
+
+1. 在五个开发任务上补齐 C-last S5、Aligned S7、C-last S7，合并三档强度和无引导对照。每任务取 0 至 9 号初态，比较完整 Following、排除 Spatial10 的任务均值、正确抓取及未抓取比例。报告写到 `$LROOT/online_strengths_xy_v1/reports/n10/`，重点查看 `summary.json` 和 `following.json`。
+2. 读取 Train6 的 S3 及 S5/S7 原轨迹，在 OOD11、Spatial02、Spatial05 每任务的 5 个训练初态上复现首次闭爪前的每次查询。按 S3、S5、S7 串行执行，对两个 Scorer 使用相同的局部 Oracle 计算方法。保留原来的 `train6_direction_xy_v1`。每档独立保存在 `train6_direction_s{3,5,7}_xy_v1`，合并表在 `$LROOT/train6_direction_strengths_xy_v1/reports/n05/by_phase.csv` 和同级 `summary.json`。
+
+`--n` 只设置开发集每任务初态数，默认 10。训练诊断固定每任务 5 个。日志位于 `$LROOT/logs/cf19_strengths_*.log`。失败时停止并显示阶段、退出码和日志路径。中断后用原命令续跑，复用通过核验的完整批次和完整轨迹缓存。可按需单独执行以下命令。
+
+```bash
+cf19_strengths dev --n 10     # 仅开发集
+cf19_strengths phases         # 仅训练轨迹分阶段诊断
+cf19_strengths summary --n 10 # 仅重建两个合并报告
+```
+
+单档诊断可用 `train6_direction run --strength 3 --n 5`，也可将 3 换成 5 或 7。显式指定强度会启用三任务、两模型、闭爪前全部查询的统一统计。省略强度仍运行旧版 S3 诊断。正式测试及其选参文件不受影响。
+
+## 早期的 Train6 单项诊断
+
 这两项诊断读取现有 train6 的记录。保留原始 `rollouts/cf19_train6_*/.../trajectories/` 下的 JSON、每批 run_config.json、train6 的 probe.json 和批次记录、原训练索引、S3 开发集计划、两个 Scorer、π0.5 和 XY 校准目录。单独复制汇总表无法复原观测。
 
 ## 在 sen1553 上执行
