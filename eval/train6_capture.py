@@ -130,12 +130,13 @@ def capture(scene, spec, traj, starts, object_ids, atol):
     return dict(windows=windows, trace=trace, close=None if stop is None else trace[-1])
 
 
-def replay_commands(scene, spec, traj, step, object_ids, atol, commands):
+def replay_commands(scene, spec, traj, step, object_ids, atol, commands, *, full_base=False):
     """Return per-branch traces beginning at the same pre-query state.
 
     Reset and replay the logged prefix for each branch so the controller's
     internal history is reconstructed too. Stop on the first close or terminal
-    transition. Compare only the common executed length of the resulting traces.
+    transition. With full_base, retain a separate unguided lookahead for the
+    Oracle reference. Only this lookahead continues through a closing action.
     """
     if type(step) is not int or step not in query_steps(traj, None) or not commands:
         raise ValueError("Expected a pre-close query and at least one branch")
@@ -156,10 +157,16 @@ def replay_commands(scene, spec, traj, step, object_ids, atol, commands):
         elif state.shape != reference.shape or not np.allclose(state, reference, rtol=0, atol=atol):
             raise ValueError(f"Branch {name} does not share initial state at step {step}")
         trace = [_point(step, obs, reader, indices)]
+        lookahead = full_base and name == "base"
+        first_close = None
         for t, action in enumerate(actions, start=step):
             obs, _, done, _ = scene.sim.step(action.tolist())
             trace.append(_point(t + 1, obs, reader, indices))
-            if done or action[6] > 0:
+            if first_close is None and action[6] > 0:
+                first_close = len(trace)
+            if done or (first_close is not None and not lookahead):
                 break
-        traces[name] = trace
+        if lookahead:
+            traces["base_lookahead"] = trace
+        traces[name] = trace[:first_close]
     return traces

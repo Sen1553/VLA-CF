@@ -1,4 +1,4 @@
-"""Diagnose train6 XY S3 using local on/off policy queries and paired simulator branches.
+"""Diagnose Train6 XY S3 or S7 using local on/off queries and paired simulator branches.
 
 Use pick_scorer/train6_diagnostics.bash from the repository root. The simulation
 and OpenPI stages run in different Python environments, one model at a time.
@@ -18,6 +18,7 @@ from eval.object02_fixed_replay import open_scene
 
 
 TASKS = ("object01", "ood11", "spatial02", "spatial05")
+S7_TASKS = ("ood11", "spatial02", "spatial05")
 MODELS = ("aligned", "C_last")
 ARRAYS = ("image", "wrist_image", "state")
 ATOL = 1e-5
@@ -70,7 +71,7 @@ def predict(evaluator, obs, frame, prompt, action_atol):
     return result
 
 
-def _branch(scene, spec, traj, frame, scores, matrix, path, calibration):
+def _branch(scene, spec, traj, frame, scores, matrix, path, calibration, *, oracle_lookahead=False):
     ids = frame["objects"]
     if [x["step"] for x in scores] != [x["step"] for x in frame["windows"]]:
         raise ValueError("Predictions do not belong to the captured queries")
@@ -78,8 +79,11 @@ def _branch(scene, spec, traj, frame, scores, matrix, path, calibration):
     for i, (w, pred) in enumerate(zip(frame["windows"], scores)):
         _check_linux_host()
         commands = {k: pred[k] for k in ("base", "guided")}
-        traces = sim.replay_commands(scene, spec, traj, w["step"], ids, ATOL, commands)
+        traces = sim.replay_commands(scene, spec, traj, w["step"], ids, ATOL, commands,
+                                     full_base=oracle_lookahead)
         row = metrics.measure(ids, matrix, w, pred, traces)
+        if oracle_lookahead:
+            row.update(metrics.oracle_alignment(matrix, w, pred, traces["base_lookahead"]))
         # Only the sampled action prefix from the active branch is in the original log.
         original = traces["guided" if w["guidance_enabled"] else "base"]
         if len(original)-1 < w["executed_steps"]:
@@ -96,15 +100,23 @@ def _branch(scene, spec, traj, frame, scores, matrix, path, calibration):
 def run(args):
     train = args.work_dir / "train6_s3_h0_seed7"
     data = sources.load_plan(train)
-    root = args.work_dir / "train6_direction_xy_v1"
-    if args.all_queries:
+    s7 = args.strength == 7
+    schema = "train6_direction_s7_xy_v1" if s7 else "train6_direction_xy_v1"
+    root = args.work_dir / schema
+    if args.all_queries and not s7:
         root = root / "all_queries"
     if args.no_trace:
         root = root / "no_trace"
-    plan = dict(schema="train6_direction_xy_v1", source=cf.digest(data), seed=data["seed"],
+    plan = dict(schema=schema, source=cf.digest(data), seed=data["seed"],
                 models=data["models"], pi=str(args.pi.resolve()), starts=None if args.all_queries else [0, 15, 30],
                 action_atol=args.action_atol, trace=not args.no_trace, replay_atol=ATOL,
                 **sources.response(data, fixed.CALIBRATION / "jacobian.npz"))
+    if s7:
+        sweep = sources.load_s7_plan(args.work_dir, data)
+        plan.update(strength=7, sweep=cf.digest(sweep))
+        models = {cf.arm_name(m, 7, 0): (m,) for m in MODELS}
+    else:
+        models = {arm: MODELS if arm == "baseline" else (arm.split("_s3")[0],) for arm in probe.ARMS}
     if not all((args.pi / name).is_dir() for name in ("params", "assets")):
         raise ValueError("Set CF19_PI to your local pi05_libero checkpoint before sourcing")
     manifest = root / "plan.json"
@@ -123,15 +135,20 @@ def run(args):
         spec = data["tasks"][task]
         with ExitStack() as stack:
             scene = None
-            for arm in probe.ARMS:
-                heads = MODELS if arm == "baseline" else (arm.split("_s3")[0],)
+            for arm, heads in models.items():
                 if args.stage == "score" and args.model not in heads:
                     continue
-                for init, traj in sources.episodes(train, data, task, arm, args.n).items():
+                records = (sources.s7_episodes(args.work_dir, data, sweep, task, arm, args.n) if s7
+                           else sources.episodes(train, data, task, arm, args.n))
+                for init, traj in records.items():
                     ident = dict(task=task, arm=arm, init=init)
                     folder = root / "cases" / task / arm / f"i{init:03d}"
                     record = dict(ident, plan=cf.digest(plan), trajectory=cf.digest(traj))
                     starts = sim.query_steps(traj, plan["starts"])
+                    if s7 and (traj["pick_guidance"]["arm"] != "guided" or
+                               not all(q["guidance_enabled"] for q in traj["pick_guidance"]["queries"]
+                                       if q["step"] in starts)):
+                        raise ValueError("Expected S7 guidance through the first close")
                     checked += 1
                     queries += len(starts)
                     label = f"{task} {arm} init={init}"
@@ -165,7 +182,7 @@ def run(args):
                             if evaluator is None:
                                 from eval.train6_policy import build
                                 evaluator = build(args.pi, Path(data["models"][model]["path"]),
-                                                  seed=data["seed"], trace=plan["trace"])
+                                                  seed=data["seed"], trace=plan["trace"], strength=args.strength)
                             with np.load(folder / "obs.npz", allow_pickle=False) as arrays:
                                 output = predict(evaluator, dict(arrays), frame, spec["prompt"], args.action_atol)
                             fixed._save(scores, dict(source, scores=output))
@@ -179,7 +196,8 @@ def run(args):
                             print("Replay", model, label, starts, flush=True)
                             if scene is None:
                                 scene = stack.enter_context(open_scene(spec, plan["seed"]))
-                            _branch(scene, spec, traj, frame, preds, plan["matrix"], branch, calibration)
+                            _branch(scene, spec, traj, frame, preds, plan["matrix"], branch, calibration,
+                                    oracle_lookahead=s7)
                             completed += 1
                         elif args.stage == "replay":
                             cached += 1
@@ -190,8 +208,11 @@ def run(args):
                             windows.append(dict(ident, model=model, target=spec["target"], **q["metrics"]))
     print(f"{args.stage} | trajectories={checked} queries={queries} new={completed} cached={cached}")
     if args.stage == "summary":
-        tag = "" if tuple(args.tasks) == TASKS else "_" + "_".join(args.tasks)
-        metrics.report(root / "reports" / (f"n{args.n:02d}" + tag), plan, windows, paths, episodes)
+        report = metrics.report
+        if s7:
+            from eval.train6_s7_metrics import report
+        tag = "" if tuple(args.tasks) == (S7_TASKS if s7 else TASKS) else "_" + "_".join(args.tasks)
+        report(root / "reports" / (f"n{args.n:02d}" + tag), plan, windows, paths, episodes)
 
 
 def main(argv=None):
@@ -200,12 +221,21 @@ def main(argv=None):
     p.add_argument("--work-dir", type=Path, required=True, help="Existing layout_xy_v1 directory")
     p.add_argument("--pi", type=Path, required=True)
     p.add_argument("--n", type=int, choices=range(1, 6), default=5)
-    p.add_argument("--tasks", nargs="+", choices=TASKS, default=TASKS)
+    p.add_argument("--tasks", nargs="+", choices=TASKS)
+    p.add_argument("--strength", type=int, choices=(3, 7), default=3,
+                   help="7 reads both recorded Train6 S7 guided streams at every pre-close query")
     p.add_argument("--model", choices=MODELS, help="Score one model per process")
     p.add_argument("--all-queries", action="store_true", help="All queries up to the first close")
     p.add_argument("--no-trace", action="store_true", help="Omit the five raw flow gradients in a separate cache")
     p.add_argument("--action-atol", type=float, default=1e-5, help="Absolute raw action tolerance for log parity")
     args = p.parse_args(argv)
+    if args.strength == 7:
+        args.tasks = args.tasks or S7_TASKS
+        args.all_queries = True
+        if args.no_trace or not set(args.tasks).issubset(S7_TASKS):
+            p.error("S7 requires flow traces and only supports ood11, spatial02 and spatial05")
+    else:
+        args.tasks = args.tasks or TASKS
     if (args.stage == "score") != bool(args.model):
         p.error("Supply --model only for the score stage")
     if not np.isfinite(args.action_atol) or args.action_atol < 0 or len(set(args.tasks)) != len(args.tasks):

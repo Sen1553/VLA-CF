@@ -122,6 +122,17 @@ class CaptureTest(unittest.TestCase):
         self.assertAlmostEqual(result["first"][-1]["xy_mm"][0], 85.)
         self.assertAlmostEqual(result["second"][-1]["xy_mm"][0], 92.)
 
+    def test_only_oracle_lookahead_continues_past_first_close(self):
+        commands = np.zeros((5, 7), float)
+        commands[1, 6] = 1.
+        result = replay.replay_commands(self.scene, self.spec, self.traj, 10, self.ids, 1e-6,
+                                        dict(base=commands, guided=commands), full_base=True)
+        self.assertEqual(self.env.reset.call_count, 2)
+        self.assertEqual(result["base"][-1]["step"], 12)
+        self.assertEqual(result["guided"][-1]["step"], 12)
+        self.assertEqual(result["base_lookahead"][-1]["step"], 15)
+        self.assertEqual(result["base_lookahead"][:3], result["base"])
+
     def test_counterfactual_requires_a_matching_starting_state(self):
         self.env.get_sim_state.side_effect = [np.zeros(4), np.ones(4)]
         cmds = np.zeros((5, 7))

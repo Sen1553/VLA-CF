@@ -39,11 +39,71 @@ def capture(scene, spec, traj, starts, ids, atol):
     return dict(windows=[w], close=None, trace=positions)
 
 
-def branches(*args):
-    return dict(base=[point(i, 0) for i in range(6)], guided=[point(i, i) for i in range(6)])
+def branches(*args, full_base=False):
+    paths = dict(base=[point(i, 0) for i in range(6)], guided=[point(i, i) for i in range(6)])
+    if full_base:
+        paths["base_lookahead"] = paths["base"]
+    return paths
 
 
 class DirectionTest(unittest.TestCase):
+    def test_oracle_uses_full_local_off_even_when_guided_closes_early(self):
+        w = dict(goals=GOALS, executed_steps=2)
+        off = branches()["base"]
+        scores = pair()
+        scores["flow_gradients"][0] *= -1
+        aligned = metrics.oracle_alignment(J, w, scores, off)
+        self.assertAlmostEqual(aligned["oracle_grad_cos"], 1.)
+        self.assertAlmostEqual(aligned["oracle_flow_cos"], .6)
+        off[-1] = point(5, 150)
+        self.assertAlmostEqual(metrics.oracle_alignment(J, w, scores, off)["oracle_grad_cos"], -1.)
+        off[-1] = point(5, 100)
+        for missing in (off, off[:3]):
+            row = metrics.oracle_alignment(J, w, scores, missing)
+            self.assertIsNone(row["oracle_grad_cos"])
+            self.assertIsNone(row["oracle_flow_cos"])
+
+    def test_s7_plan_binds_source_and_heads(self):
+        tasks = {name: {} for name in run.TASKS}
+        source = dict(tasks=tasks, groups=tasks, seed=7, models={"aligned": "v1"}, preferences_dir="prefs")
+        subset = {t: tasks[t] for t in run.S7_TASKS}
+        plan = dict(source=run.cf.digest(source), models=source["models"], seed=7, preferences_dir="prefs",
+                    tasks=subset, groups=subset, purpose="train6_strengths_xy_v1", schema=run.cf.PROCEDURE,
+                    choices=[[5, 0], [7, 0]])
+        with patch.object(run.cf, "read_json", return_value=plan):
+            self.assertEqual(run.sources.load_s7_plan(Path("."), source), plan)
+            plan["models"] = {"aligned": "other"}
+            with self.assertRaisesRegex(ValueError, "S7 settings"):
+                run.sources.load_s7_plan(Path("."), source)
+
+    def test_read_only_s7_batches_verify_all_five_before_slicing(self):
+        source = dict(groups={"ood11": {str(i): str(i) for i in range(5)}})
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / "trajectories"
+            folder.mkdir()
+            for i in range(5):
+                run.cf.write_json(folder / f"{i}.json", dict(status="valid", episode_index=i,
+                                                            pick_guidance=dict(init_state_id=i)))
+
+            def read(dest, stage, plan, job, verify):
+                self.assertTrue(verify)
+                self.assertEqual(stage, "train")
+                control = job["arm"] == "baseline"
+                self.assertEqual(dest.name, "train6_s3_h0_seed7" if control else "train6_strengths_xy_v1")
+                self.assertEqual(job["strength"], 3 if control else 7)
+                return [dict(arm=job["arm"], task="ood11", init=i, group=str(i), scene="s",
+                             prompt="apple", target="apple_1", observation="obs", key=i, touch=False,
+                             status="valid", pick="wrong", success=False, directory=temp) for i in range(5)]
+            with patch.object(run.cf, "read_batch", side_effect=read) as read_batch:
+                result = run.sources.s7_episodes(root, source, source, "ood11", "C_last_s7_h0", 1)
+                self.assertEqual(list(result), [0])
+                self.assertEqual(read_batch.call_count, 2)
+                run.cf.write_json(folder / "4.json", dict(status="invalid_initial", episode_index=4,
+                                                           pick_guidance=dict(init_state_id=4)))
+                with self.assertRaisesRegex(ValueError, "Invalid or duplicate"):
+                    run.sources.s7_episodes(root, source, source, "ood11", "C_last_s7_h0", 1)
+
     def test_local_physics_and_partial_close(self):
         w = capture(None, None, dict(arm="baseline"), None, None, 0)["windows"][0]
         draws = dict(pair(), max_action_error=0)
@@ -85,6 +145,8 @@ class DirectionTest(unittest.TestCase):
                     conditions=["on " + name + " plate_1" for name in IDS]))})
             def data(train, source, task, arm, n):
                 return {i: dict(arm=arm, following=dict(touched=False), pick_guidance=dict(
+                    arm="guided" if arm != "baseline" else arm,
+                    queries=[dict(step=0, guidance_enabled=arm != "baseline")],
                     stop_step=None, picked_object=None, following_success=False)) for i in range(n)}
             options = ["--work-dir", folder, "--pi", folder, "--tasks", "ood11", "--n", "1"]
             with patch.object(run.sources, "load_plan", return_value=plan), \
@@ -109,7 +171,23 @@ class DirectionTest(unittest.TestCase):
                 self.assertEqual(report["trajectories"], 3)
                 self.assertEqual(report["paired_queries"], 4)
                 self.assertEqual(report["max_action_error"], 0.)
-                next(root.rglob("obs.npz")).write_bytes(b"changed")
+                with patch.object(run.sources, "load_s7_plan", return_value={"seed": 7}), \
+                        patch.object(run.sources, "s7_episodes", side_effect=lambda root, *a: data(*a)):
+                    args = options + ["--strength", "7"]
+                    for repeat in range(2):
+                        run.main(["prepare"] + args)
+                        for name in run.MODELS:
+                            run.main(["score", "--model", name] + args)
+                        run.main(["replay"] + args)
+                        run.main(["summary"] + args)
+                    self.assertEqual((capt.call_count, replay.call_count, build.call_count), (5, 6, 4))
+                    self.assertEqual(build.call_args.kwargs["strength"], 7)
+                    self.assertIsNone(capt.call_args.args[3])
+                    s7 = run.cf.read_json(root / "train6_direction_s7_xy_v1/reports/n01_ood11/summary.json")
+                    self.assertEqual((s7["trajectories"], s7["paired_queries"]), (2, 2))
+                    self.assertEqual(len(s7["by_phase"]), 6)
+                    self.assertAlmostEqual(s7["by_phase"][0]["oracle_flow_cos"], 1.)
+                next((root / "train6_direction_xy_v1").rglob("obs.npz")).write_bytes(b"changed")
                 with self.assertRaisesRegex(ValueError, "Invalid cached"):
                     run.main(["prepare"] + options)
 

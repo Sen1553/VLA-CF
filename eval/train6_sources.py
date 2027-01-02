@@ -50,6 +50,39 @@ def episodes(train_dir, plan, task, arm, n):
     probe.check_groups(plan, job, rows)
     if arm != "baseline":
         _paired(cf.read_batch(train_dir, "train", plan, jobs["baseline"]) + rows)
+    return _read_trajectories(rows, n)
+
+
+def load_s7_plan(root, source):
+    """Bind the S7 receipts to the same Train6 resets and frozen heads as S3."""
+    from eval import train6_strengths as sweep
+
+    plan = cf.read_json(root / "train6_strengths_xy_v1" / "plan.json")
+    expected = dict(schema=cf.PROCEDURE, purpose="train6_strengths_xy_v1", seed=7,
+                    source=cf.digest(source), preferences_dir=source["preferences_dir"],
+                    models=source["models"], choices=[[s, 0] for s in sweep.STRENGTHS])
+    for field in ("tasks", "groups"):
+        expected[field] = {t: source[field][t] for t in sweep.oracle.TASKS}
+    if source["seed"] != 7 or any(plan.get(k) != v for k, v in expected.items()):
+        raise ValueError("Train6 S7 settings, source, heads or training groups changed")
+    return plan
+
+
+def s7_episodes(root, source, plan, task, arm, n):
+    """Verify the recorded S7 guided arm against its original paired baseline."""
+    from eval import train6_strengths as sweep
+
+    jobs = {(j["task"], j["arm"]): j for j in sweep.schedule((7,))}
+    if (task, arm) not in jobs or not 1 <= n <= probe.COUNT:
+        raise ValueError("Expected a Train6 S7 guided arm and n=1..5")
+    base_job = next(j for j in probe.schedule(False) if j["task"] == task and j["arm"] == "baseline")
+    base = cf.read_batch(root / "train6_s3_h0_seed7", "train", source, base_job, verify=True)
+    probe.check_groups(source, base_job, base)
+    rows = sweep.verified(root / "train6_strengths_xy_v1", plan, jobs[task, arm], base)
+    return _read_trajectories(rows, n)
+
+
+def _read_trajectories(rows, n):
     directory = Path(rows[0]["directory"]) / "trajectories"
     result = {}
     for path in sorted(directory.glob("*.json")):

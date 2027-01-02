@@ -99,9 +99,14 @@ class Train6PolicyTests(unittest.TestCase):
                 "pick_scorer.inference.PickScorer", return_value=scorer):
             normal = train6_policy.build("pi", "head")
             observed = train6_policy.build("pi", "head", trace=True)
+            s7 = train6_policy.build("pi", "head", trace=True, strength=7)
             for key in (2**32 - 1, 0):
                 request = dict(query(), key=key)
                 plain, out = normal(**request), observed(**request)
+                stronger = s7(**request)
+                np.testing.assert_allclose(stronger["base"], out["base"], atol=2e-6)
+                np.testing.assert_allclose(stronger["guided"][:, :2] - out["base"][:, :2],
+                                           (out["guided"][:, :2] - out["base"][:, :2]) * (7/3), atol=3e-6)
                 for name in plain:
                     np.testing.assert_allclose(out[name], plain[name], atol=2e-6)
                 xy = out["base"][:, :2]

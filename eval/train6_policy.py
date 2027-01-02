@@ -21,8 +21,8 @@ def _checked(value, shape, name):
     return a
 
 
-def build(pi, checkpoint, seed=7, *, trace=False):
-    """Load frozen XY S3 once and return a keyword-only query evaluator.
+def build(pi, checkpoint, seed=7, *, trace=False, strength=3.0):
+    """Load a frozen XY head once and return a keyword-only query evaluator.
 
     base, guided: first five raw 7D controls with identical policy noise.
     gradient: dS/dXY on the first five raw controls of the unguided sample.
@@ -36,7 +36,7 @@ def build(pi, checkpoint, seed=7, *, trace=False):
         records.append((float(time), np.array(raw_gradient, copy=True)))
 
     policy = GuidedPickPolicy(
-        None, pi, checkpoint, seed=seed, axes="xy", strength=3.0, max_time=0.5,
+        None, pi, checkpoint, seed=seed, axes="xy", strength=float(strength), max_time=0.5,
         normalization="unit", gradient_observer=record if trace else None)
     if policy.scorer.config.state_mode != "none":
         raise ValueError("Train6 requires a state-free scorer")

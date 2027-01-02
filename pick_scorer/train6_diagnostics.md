@@ -106,3 +106,39 @@ train6_strengths --summary-only
 可先运行 `time train6_strengths --strengths 5` 完成 30 条并查看 S3/S5 汇总，再运行 `time train6_strengths` 补齐剩余 30 条并生成完整汇总。中断后重复原命令，已核验批次会跳过，未完成批次重新执行。仅查看部分结果时使用相同的 `--strengths 5` 或 `--strengths 7` 加上 `--summary-only`。
 
 完整报告位于 `$LROOT/train6_strengths_xy_v1/reports/n05/`，单独强度报告位于 `n05_s5/` 或 `n05_s7/`。查看 `summary.json` 的同强度对照和逐档强度变化、`by_task.csv` 的分任务结果、`episodes.csv` 的逐初态结果。日志在 `$LROOT/logs/train6_strengths_*.log`，新增轨迹在 `rollouts/cf19_train6_strengths_*/`。这组训练初态诊断不参与开发集选参和正式测试。
+
+## 实验五 · 在五个开发任务上比较 S7 和 S3
+
+在原 Ubuntu 仓库执行。保留开发集的 `validation_v1/online`、`$LROOT/online_s3_h0_seed7`、训练索引和 Aligned、C-best、C-last 权重。C-best 仅用于核验原 S3 计划。使用原来的 π0.5 路径和 LIBERO 配置，无需单独启动服务。
+
+```bash
+cd ~/data/new_python_project/CRL_Project/VLA-CF
+git pull --ff-only origin main
+source pick_scorer/train6_diagnostics.bash
+cf19_dev_s7 --n 10 --dry-run
+time cf19_dev_s7 --n 10
+cf19_dev_s7 --n 10 --summary-only
+```
+
+每任务取前 10 个初态（0–9）。在 Object02、OOD10、OOD15、Spatial10、Spatial15 上复用 Baseline、Aligned S3、C-last S3 共 150 条。首次执行只为 Aligned 和 C-last 各新增 50 条轨迹，每批 5 条，共 20 批。S7 沿用 XY 单位范数、seed 7、后 5 个去噪步引导、每 5 步重规划、首次闭爪停止，额外步数上限为 0。中断后重复原命令，已核验的完整批次会跳过。增加 `--n` 时可复用已有批次，取值为 5 至 50 的 5 的倍数。
+
+报告在 `$LROOT/online_s7_h0_seed7/reports/n10/`。查看 `summary.json` 的 Pick、Following 和 NoPick，以及 `following.json` 的配对增减和排除 Spatial10 后另外四个任务的平均 Following。此次开发集诊断保留原来的 `selection.json`，不运行正式测试。
+
+## 实验六 · 逐次重规划检查 S7 梯度
+
+这一步独立读取实验四中两个模型各自在 OOD11、Spatial02、Spatial05 上的 S7 轨迹，共 30 条。保留 Train6 S3 和 S7 的计划、批次记录、原始 `rollouts/` 下的轨迹 JSON 和配置，以及原 XY 校准目录。复用同一 Bash 环境，和实验五串行执行。
+
+```bash
+train6_direction check --strength 7 --n 5
+# 可选。先检查 Spatial02 的首个训练初态，两个模型各一条。
+time train6_direction run --strength 7 --tasks spatial02 --n 1
+time train6_direction run --strength 7 --n 5
+train6_direction summary --strength 7 --n 5
+```
+
+`--strength 7` 自动覆盖首次闭爪前的每次重规划，包括发出首次闭爪的查询。未闭爪的轨迹检查至结束。逐次恢复原状态，使用原观察和噪声键复现 S7，并核对已执行的动作和末端位置。用同一状态下关闭引导的动作预演 5 步，再按实验三的公式计算该状态的 Oracle 方向。此过程只做局部回放，不新增在线轨迹。中断后可重复 `run`，每个阶段按轨迹复用完整缓存。省略 `--strength` 仍按实验一的 S3 规则运行。
+
+完整报告在 `$LROOT/train6_direction_s7_xy_v1/reports/n05/`。按查询起点分为 [0,15)、[15,30)、30 至首次闭爪或轨迹结束。查看 `by_phase.csv` 的分段结果、`windows.csv` 的逐次记录及 `summary.json` 的覆盖情况。每段先对单条轨迹求均值，再对有有效数据的轨迹等权平均。
+
+- `oracle_grad_cos` 比较未引导动作上的 Scorer 梯度与局部 Oracle 方向。`oracle_flow_cos` 比较实际引导的五个去噪步各自的原始 XY 梯度与同一参考方向，再取均值。方向未定义或未引导预演不足 5 步时留空。
+- 若引导分支提前闭爪，仍可使用完整未引导预演计算方向。分段表中 `delta_cos`、`gain_mm`、`relative_gain_mm` 和 `on_progress_mm` 只统计两分支共同执行满 5 步的窗口。`gain_mm` 表示相对关闭引导多接近目标多少，`on_progress_mm` 表示从当前起点实际接近目标多少。注意对照每段有效轨迹数和完整窗口数。

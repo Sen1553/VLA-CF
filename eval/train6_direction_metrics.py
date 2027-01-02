@@ -25,6 +25,23 @@ def mean(values):
     return float(np.mean(valid)) if valid else None
 
 
+def oracle_alignment(matrix, window, scores, lookahead):
+    """Use the same frozen target and local five-step OFF endpoint as the online Oracle."""
+    from eval.train6_oracle_client import direction
+
+    row = dict(oracle_lookahead_steps=len(lookahead)-1, oracle_grad_cos=None, oracle_flow_cos=None)
+    if len(lookahead) != 6:
+        return row
+    goal = _array(window["goals"][0], (3,))[:2]
+    endpoint = _array(lookahead[-1]["eef"], (3,))[:2]
+    ref = direction(matrix, goal, endpoint).ravel().astype(float)
+    row["oracle_grad_cos"] = _cos(_array(scores["gradient"], (5, 2)).ravel(), ref)
+    if "flow_gradients" in scores:
+        flow = _array(scores["flow_gradients"], (5, 5, 2))
+        row["oracle_flow_cos"] = mean(_cos(g.ravel(), ref) for g in flow)
+    return row
+
+
 def measure(names, matrix, window, scores, branches):
     """Index 0 is the requested object. Freeze all sites at the shared query time.
 

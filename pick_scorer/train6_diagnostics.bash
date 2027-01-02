@@ -60,15 +60,18 @@ train6_swap()      { _train6_dispatch swap "$@"; }
 _train6_online() (
   set -o pipefail
   local kind="$1"
+  local module="eval.train6_$kind"
+  if [[ "$kind" == dev_s7 ]]; then module=eval.cf19_dev_s7; fi
   shift
   _cf19_root || return
   local log="$LROOT/logs/train6_${kind}_$(date +%Y%m%d_%H%M%S)_${BASHPID}.log"
   mkdir -p "$LROOT/logs" || return
   echo "Log $log"
-  nice -n 10 "$CF19_LAB" -X faulthandler -u -m "eval.train6_$kind" \
+  nice -n 10 "$CF19_LAB" -X faulthandler -u -m "$module" \
     --work-dir "$LROOT" --pi "$CF19_PI" --policy-python "$CF19_PY" --port "$CF19_PORT" "$@" \
     2>&1 | tee -a "$log"
 )
 
 train6_oracle()    { _train6_online oracle "$@"; }
 train6_strengths() { _train6_online strengths "$@"; }
+cf19_dev_s7()      { _train6_online dev_s7 "$@"; }
