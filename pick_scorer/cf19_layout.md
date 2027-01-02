@@ -154,3 +154,19 @@ layout_probe --n 50
 ```
 
 分别写入 `$LROOT/object02_probe/n05` 和 `n50`。读取原 `object02_prompt_gradients_v1` 及 `object02_swap_xy_v2`，可通过 --original-dir 和 --swap-dir 覆盖。脚本检查旧实验与新权重来源、四组配置和帧完整性，四个模型共用相同的图像、指令和原动作重新计算梯度，不需要重新仿真。检查 Butter 与 Tomato Sauce 的 Both 是否提高、SameSite 是否下降、NewGain 是否为正，并同时查看未移动的 Cream Cheese。SameSite 降低可能来自梯度退化，需要结合 Both、有效窗口数和余弦值判断。这个检查衡量位置变化响应。最终的 Following 提升还需独立的在线实验。
+
+## 7　强度 3 的开发集在线评估
+
+在 Ubuntu 仓库根目录执行。保留原始 `validation_v1/online` 计划、选择记录、开发集汇总和批次记录，以及原 Aligned 和 C 的 best、last 权重。脚本复用未引导基线和原 Aligned S3，依次加载 C-best 与 C-last。运行前关闭同端口的旧策略服务。沿用 XY、单位范数、强度 3、去噪后半程、每 5 步重规划、首次闭爪停止、无额外步数上限和 seed 7。
+
+```bash
+source pick_scorer/cf19_layout.bash
+layout_s3 --n 50 --dry-run
+layout_s3 --n 5
+layout_s3 --n 50
+layout_s3 --n 50 --summary-only
+```
+
+每个任务使用前 N 个初态，按 5 条一批串行。首次试跑新增 50 条，全量再补 450 条。中断后原命令可续跑，保留已校验的批次以及对应的 rollouts。仅运行一个权重可加 `--only best` 或 `--only last`，再去掉该选项复用已完成的批次并得到联合对比。不要并行执行。该实验不更改正式测试的配置或结果。
+
+结果写入 `$LROOT/online_s3_h0_seed7/reports/n50`，试跑为 `n05`，单权重报告带 `_best` 或 `_last`。查看 `summary.json`、`by_task.csv` 和 `episodes.csv`。其中 success 为 Following。另存 `following.json` 记录逐初态配对的成功增减数量，以及排除 Spatial10 后四个任务的平均 Following，后者只作诊断。主要结果按原开发集的场景宏平均汇报。

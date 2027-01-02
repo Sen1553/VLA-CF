@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from eval import cf19_online as cf
 from eval import cf19_s5_probe as probe
+from eval import cf19_layout_online as layout
 
 
 class StrengthFiveProbeTest(unittest.TestCase):
@@ -34,7 +35,7 @@ class StrengthFiveProbeTest(unittest.TestCase):
         t = job["task"]
         rows = [dict(task=t, arm=job["arm"], init=i, group=str(i), status="valid",
                      observation="hash", key=i, scene=plan["tasks"][t]["scene"],
-                     prompt=t, target=t, pick="correct", success=job["arm"] == "aligned_s5_h0",
+                     prompt=t, target=t, pick="correct", success=job["arm"] in ("aligned_s5_h0", "C_last_s3_h0"),
                      touch=True, first_xy=[[0., 0.]] * 5, guided_steps=0)
                 for i in range(job["start"], job["start"] + job["count"])]
         batch = dict(job=job, plan=cf.digest(plan), rows=rows, directory="fixture")
@@ -71,6 +72,45 @@ class StrengthFiveProbeTest(unittest.TestCase):
         cf.write_json(probe.SOURCE / "selection.json", {})
         with self.assertRaisesRegex(ValueError, "selection"):
             probe.load_prior(5)
+
+    def test_layout_s3_development_only_and_incremental_reports(self):
+        args = ["--work-dir", str(probe.DEST), "--policy-python", "py", "--pi", "pi"]
+        with self.assertRaisesRegex(ValueError, "S3"):
+            layout.main(args + ["--dry-run"])
+        src = cf.read_json(probe.SOURCE/"plan.json")
+        summary = cf.read_json(probe.SOURCE/"dev/summary.json")
+        summary["overall"]["aligned_s3_h0"]["pick"] = .5
+        cf.write_json(probe.SOURCE/"dev/summary.json", summary)
+        cf.write_json(probe.SOURCE/"selection.json", cf.selection(src, summary))
+        models = {k: dict(epoch=i) for k, i in zip(("aligned", "C_best", "C_last"), (29, 8, 16))}
+        dest = probe.DEST / "online_s3_h0_seed7"
+        with patch.object(layout, "check_models", return_value=models), patch.object(probe, "run_jobs") as run, \
+                redirect_stdout(io.StringIO()) as output:
+            layout.main(args + ["--dry-run"])
+            self.assertIn("new episodes: 50", output.getvalue())
+            self.assertFalse(dest.exists())
+            plan, jobs, base = layout.prepare(probe.DEST, 5, None)
+            self.assertEqual({r["arm"] for r in base}, set(layout.REFS))
+            self.assertEqual([j["model"] for j in jobs], ["C_best"] * 5 + ["C_last"] * 5)
+            self.assertTrue(all((j["strength"], j["cap"], plan["tasks"][j["task"]]["role"])
+                                == (3., 0, "online_dev") for j in jobs))
+            dest.mkdir(parents=True)
+            cf.write_json(dest/"probe.json", plan)
+            for j in jobs:
+                self.save(dest, plan, j)
+            layout.main(args + ["--n", "10", "--only", "last", "--dry-run"])
+            self.assertIn("new episodes: 25", output.getvalue())
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                layout.main(args + ["--summary-only", "--n", "10"])
+            with patch.object(cf, "verify_batch", side_effect=lambda _, p, j, **kw: cf.read_batch(dest, "dev", p, j)):
+                layout.main(args + ["--summary-only"])
+            result = cf.read_json(dest/"reports/n05/following.json")
+            self.assertEqual(result["paired"]["C_best_s3_h0_to_C_last_s3_h0"]["net"], 25)
+            self.assertEqual(result["task_mean_except_spatial10"]["C_last_s3_h0"], 1.)
+            cf.write_json(dest/"probe.json", dict(plan, seed=123))
+            with self.assertRaisesRegex(ValueError, "mix"):
+                layout.main(args + ["--dry-run"])
+            run.assert_not_called()
 
 
 if __name__ == "__main__":

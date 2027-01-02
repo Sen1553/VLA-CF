@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from eval import cf19_layout_probe as probe
+from eval import cf19_layout_online as online
 from eval.test_object02_swap_metrics import _case
 from eval.object02_gradients import IDS, PROMPTS
 
@@ -42,6 +43,22 @@ class AblationProbeTest(unittest.TestCase):
         best = dict(self.records["C"], epoch=8, best_metric=.96, best_loss=.1, bad_epochs=0)
         last = dict(deepcopy(best), epoch=16, bad_epochs=8)
         return dict(aligned=dict(self.records["aligned"], epoch=29), C_best=best, C_last=last)
+
+    def test_online_matches_offline_checkpoints(self):
+        records = self.c_checkpoints()
+        records["aligned"]["preferences_fingerprint"] = "fp"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(online, "validate_checkpoints", return_value=records):
+            root = Path(tmp)
+            (root/"C").mkdir()
+            for name in ("ref.npz", "C/best.npz", "C/last.npz"):
+                (root/name).write_bytes(name.encode())
+            ref = dict(path=str((root/"ref.npz").resolve()), epoch=29, sha=online.cf.file_sha256(root/"ref.npz"))
+            source = dict(models=dict(aligned=ref), fingerprint="fp")
+            models = online.check_models(source, root)
+            self.assertEqual(models["C_best"]["epoch"], 8)
+            online.cf.write_json(root/"val_C.json", dict(checkpoint_epoch=8, checkpoint_sha256=models["C_last"]["sha"]))
+            with self.assertRaisesRegex(ValueError, "C_best"):
+                online.check_models(source, root)
 
     def test_compare_c_requires_consistent_checkpoints(self):
         records = self.c_checkpoints()

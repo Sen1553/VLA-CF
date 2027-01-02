@@ -19,7 +19,7 @@ DEST = RUN / "probe_s5_h0_seed7/online"
 ORDER = ("baseline", "full_s3_h0", "full_s5_h0", "aligned_s3_h0", "aligned_s5_h0")
 
 
-def load_prior(n):
+def load_references(n, arms):
     """Read only complete, signed development batches from the same initial states."""
     plan = cf.read_json(SOURCE / "plan.json")
     lock = cf.read_json(SOURCE / "selection.json")
@@ -29,10 +29,15 @@ def load_prior(n):
         raise ValueError("Check the original CF19 plan, seed, batch size and selection.")
     base = []
     for job in cf.schedule(plan, "dev", plan["choices"]):
-        if job["start"] < n and job["arm"] in ("baseline", "full_s3_h0", "aligned_s3_h0"):
+        if job["start"] < n and job["arm"] in arms:
             base.extend(cf.read_batch(SOURCE, "dev", plan, job))
-    if len(base) != 15 * n or len(_paired(base)) != 3:
+    if len(base) != 5 * n * len(arms) or set(_paired(base)) != set(arms):
         raise ValueError("Missing baseline / s3 records.")
+    return plan, lock, base
+
+
+def load_prior(n):
+    plan, lock, base = load_references(n, ("baseline", "full_s3_h0", "aligned_s3_h0"))
     probe = dict(plan, choices=[[5.0, 0]], source_plan=cf.digest(plan),
                  source_report=lock["development"], purpose="dev_probe_s5_v1")
     jobs = [j for j in cf.schedule(probe, "dev", probe["choices"])
@@ -40,7 +45,7 @@ def load_prior(n):
     return probe, jobs, base
 
 
-def run_jobs(args, plan, jobs, base):
+def run_jobs(args, plan, jobs, base, *, destination=None, tag_suffix="probe5"):
     """Start one policy at a time and commit only matched five-episode batches."""
     import yaml
     from eval.collect_pick_data import _check_linux_host
@@ -56,10 +61,11 @@ def run_jobs(args, plan, jobs, base):
             or any(cf.file_sha256(m["path"]) != m["sha"] for m in plan["models"].values())):
         raise ValueError("Check pi05, Python, frozen scorers and preference cache.")
     _check_linux_host()
-    DEST.mkdir(parents=True, exist_ok=True)
-    if not (DEST/"probe.json").exists():
-        cf.write_json(DEST/"probe.json", plan)
-    tag = "cf19_" + cf.digest(plan)[:8] + "_probe5_"
+    dest = DEST if destination is None else destination
+    dest.mkdir(parents=True, exist_ok=True)
+    if not (dest/"probe.json").exists():
+        cf.write_json(dest/"probe.json", plan)
+    tag = "cf19_" + cf.digest(plan)[:8] + "_" + tag_suffix + "_"
     done = 0
     for model, block in groupby(jobs, key=lambda j: j["model"]):
         block = list(block)
@@ -84,7 +90,7 @@ def run_jobs(args, plan, jobs, base):
                 ref = [r for r in base if r["task"] == t and s <= r["init"] < s + 5]
                 _paired(ref + rows)
                 batch = dict(job=job, plan=cf.digest(plan), directory=str(path), rows=rows)
-                receipt = cf._receipt(DEST, "dev", job)
+                receipt = cf._receipt(dest, "dev", job)
                 receipt.parent.mkdir(parents=True, exist_ok=True)
                 if receipt.exists():
                     raise RuntimeError("Concurrent run or existing batch. Stop and resume serially.")
@@ -94,18 +100,26 @@ def run_jobs(args, plan, jobs, base):
                     time.sleep(5)
 
 
+def following_table(rows, r, order, comparisons):
+    print("\nFollowing (%)    " + " ".join(f"{arm:>16}" for arm in order))
+    for label, table in list(r["by_task"].items()) + [("task_mean", r["task_macro"]), ("scene_mean", r["overall"])]:
+        print(f"{label:16} " + " ".join(f"{table[a]['success']:16.1%}" for a in order))
+    by = _paired(rows)
+    result = {}
+    for a, b in comparisons:
+        diffs = [int(by[b][k]["success"]) - int(x["success"]) for k, x in by[a].items() if x["status"] == "valid"]
+        result[a + "_to_" + b] = dict(valid=len(diffs), gains=diffs.count(1), losses=diffs.count(-1), net=sum(diffs))
+        print(f"{a} -> {b}  Following gains={diffs.count(1)} losses={diffs.count(-1)} net={sum(diffs):+d}")
+    return result
+
+
 def report(rows, n):
     path = DEST/"reports"/f"n{n:02d}"
     r = summarize(rows, path)
-    print("\nFollowing (%)    " + " ".join(f"{arm:>16}" for arm in ORDER))
-    for label, table in list(r["by_task"].items()) + [("task_mean", r["task_macro"]), ("scene_mean", r["overall"])]:
-        print(f"{label:16} " + " ".join(f"{table[a]['success']:16.1%}" for a in ORDER))
-    by = _paired(rows)
-    for a, b in (("baseline", "full_s5_h0"), ("baseline", "aligned_s5_h0"),
-                 ("full_s3_h0", "full_s5_h0"), ("aligned_s3_h0", "aligned_s5_h0"),
-                 ("full_s5_h0", "aligned_s5_h0")):
-        diffs = [int(by[b][k]["success"]) - int(x["success"]) for k, x in by[a].items() if x["status"] == "valid"]
-        print(f"{a} -> {b}  Following gains={diffs.count(1)} losses={diffs.count(-1)} net={sum(diffs):+d}")
+    following_table(rows, r, ORDER, (
+        ("baseline", "full_s5_h0"), ("baseline", "aligned_s5_h0"),
+        ("full_s3_h0", "full_s5_h0"), ("aligned_s3_h0", "aligned_s5_h0"),
+        ("full_s5_h0", "aligned_s5_h0")))
     print("Saved:", path/"summary.json")
 
 
