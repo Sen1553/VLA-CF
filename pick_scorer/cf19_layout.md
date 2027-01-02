@@ -99,7 +99,7 @@ layout_train C
 layout_eval C
 ```
 
-A、B、C 分别写入独立目录，均从头训练。用于比较的 base 是原有 Aligned，和它们一样使用偏好及梯度两种监督。训练参数沿用 seed 7、batch 16、30 epochs、patience 8、验证集偏好准确率选模、state-mode none、XY 五步梯度、梯度权重 0.1。训练中断且已有 last.npz 时用例如 `layout_train C --resume`。比较时保持其他配置相同。已有模型可直接重复执行 layout_eval，刷新本轮 val_组名.json 和对应的逐对分数。
+A、B、C 分别写入独立目录，均从头训练。用于比较的 base 是原有 Aligned，和它们一样使用偏好及梯度两种监督。训练参数沿用 seed 7、batch 16、30 epochs、patience 8、验证集偏好准确率选模、state-mode none、XY 五步梯度、梯度权重 0.1。训练中断且已有 last.npz 时用例如 `layout_train C --resume`。比较时保持其他配置相同。若已生成 `val_组名.json` 和对应的逐对分数，直接复用同一权重和数据的结果。评估入口会拒绝覆盖已有文件。
 
 每个有效样本用同一个雅可比矩阵将目标和各候选物体方向映射到五步 XY 动作空间。以 $g$ 表示模型的单位动作梯度，$d_i$ 表示指令目标的单位参考方向，$s_i=g^\top d_i$。干扰物集合取任务条件中的其余合法抓取实例，排除容器、目标本身及无效方向。每步只对最严重的相对方向错误加权。
 
@@ -117,6 +117,34 @@ $$
 无布局时 $\alpha=0$。验证只使用原有 validation。关注梯度 cosine、alternate、swap_both、own_win 和 mean_gap，同时检查两类偏好准确率有无明显回退。own_win 衡量目标方向相似度严格高于全部有效干扰物的比例，mean_gap 为目标与最强干扰物的余弦差均值。统计按有有效干扰物的唯一 match 计算。
 
 ## 6　开发集换位复测
+
+### 只比较原始 Aligned 与 C 的两个训练轮次
+
+在仓库根目录执行。无需 A、B 权重。开发集复测还需要保留原 Full 权重、开发集计划、XY 雅可比矩阵、原始和换位两套 Object02 的 frames、scores 及 plan，以校验缓存来源。复测前无需启动推理服务。
+
+```bash
+source pick_scorer/cf19_layout.bash
+layout_probe --compare-c --n 5
+layout_probe --compare-c --n 50
+```
+
+三种权重共用相同初态、指令及动作。控制台打印实际轮次。结果存入 `$LROOT/object02_probe_c/n05` 和 `n50`，均含 `summary.json` 与 `paired.csv`。已有结果目录会被保留。5 个初态是 50 个初态的子集，只用于试运行。换位后重点检查 Butter 和 Tomato Sauce 的 Both、SameSite、NewGain，以及未移动的 Cream Cheese。此处仅检验梯度方向，实际 Following 需另行在线评估。
+
+内部验证集可单独运行，无需依赖换位结果。下列命令共用原验证窗口和带干扰物的方向标签。若前两组已完成，只运行缺少的组。
+
+```bash
+layout_eval base
+layout_eval C
+layout_eval C_last
+```
+
+|验证命令中的组名|换位报告中的名称|权重|验证输出文件|
+|---|---|---|---|
+|base|aligned|原始 Aligned 最佳权重|`val_base.json`|
+|C|C_best|`C/best.npz`|`val_C.json`|
+|C_last|C_last|`C/last.npz`|`val_C_last.json`|
+
+### 比较完整四组消融
 
 若保留了原 Object02 诊断的原始 frames、scores、plan 和开发集计划，四组训练完成后可复用缓存。
 

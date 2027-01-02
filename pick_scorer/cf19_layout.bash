@@ -70,7 +70,8 @@ layout_eval() {
   case "$arm" in
     base) ckpt="$CF19_ALIGNED" ;;
     A|B|C) ckpt="$LROOT/$arm/best.npz" ;;
-    *) echo 'Choose base, A, B or C.' >&2; return 2 ;;
+    C_last) ckpt="$LROOT/C/last.npz" ;;
+    *) echo 'Choose base, A, B, C or C_last.' >&2; return 2 ;;
   esac
   nice -n 10 "$CF19_PY" -u -m pick_scorer.evaluate --preferences-dir "$CF19_PREF" \
     --features "$CF19_FEAT" --gradient-labels "$LLABELS" --include-distractors \

@@ -1,11 +1,11 @@
-"""Exercise four-arm attribution on paired synthetic Object02 frames."""
+"""Exercise ablation and best/last comparisons on paired synthetic Object02 frames."""
 from contextlib import redirect_stdout
 from copy import deepcopy
 import io
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -15,7 +15,7 @@ from eval.object02_gradients import IDS, PROMPTS
 
 
 class AblationProbeTest(unittest.TestCase):
-    def test_shared_config_required(self):
+    def setUp(self):
         ref = dict(method="full", axes="xy", plan_id="train", model_sha256="J", eps=1e-6,
                    weight=.1, selection="preference", labels_sha256="old")
         records = {}
@@ -28,11 +28,60 @@ class AblationProbeTest(unittest.TestCase):
             if key in ("B", "C"):
                 g["distractor_rho"] = .5
             records[key] = dict(training_config=dict(seed=7, gradient_alignment=g))
-        plan = dict(jacobian_sha="J", calibration="train")
+        self.records = records
+        self.plan = dict(jacobian_sha="J", calibration="train")
+
+    def test_shared_config_required(self):
+        records, plan = self.records, self.plan
         probe.verify_heads(records, plan)
         records["C"]["training_config"]["gradient_alignment"]["distractor_rho"] = .3
         with self.assertRaisesRegex(ValueError, "hyperparameters"):
             probe.verify_heads(records, plan)
+
+    def c_checkpoints(self):
+        best = dict(self.records["C"], epoch=8, best_metric=.96, best_loss=.1, bad_epochs=0)
+        last = dict(deepcopy(best), epoch=16, bad_epochs=8)
+        return dict(aligned=dict(self.records["aligned"], epoch=29), C_best=best, C_last=last)
+
+    def test_compare_c_requires_consistent_checkpoints(self):
+        records = self.c_checkpoints()
+        probe.verify_heads(records, self.plan)
+        records["C_last"]["epoch"] = 15
+        with self.assertRaisesRegex(ValueError, "best epoch"):
+            probe.verify_heads(records, self.plan)
+        records = self.c_checkpoints()
+        records["C_last"]["training_config"]["gradient_alignment"]["layout"]["fraction"] = .5
+        with self.assertRaisesRegex(ValueError, "training settings"):
+            probe.verify_heads(records, self.plan)
+        with self.assertRaisesRegex(ValueError, "Wrong ablation"):
+            probe.verify_heads(dict(records, C_last=self.records["A"]), self.plan)
+
+    def test_compare_c_only_uses_three_heads_and_separate_output(self):
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+            root = Path(folder)
+            paths = dict(aligned=probe.fixed.HEADS["aligned"], C_best=root / "C/best.npz",
+                         C_last=root / "C/last.npz")
+            (root / "object02_probe" / "n01").mkdir(parents=True)
+            plan = dict(self.plan, prompts=PROMPTS)
+            args = ["--work-dir", folder, "--pi", folder, "--compare-c", "--n", "1"]
+            scorer = Mock(checkpoint_sha256={k: str(v) for k, v in paths.items()})
+            with patch.object(probe.dev, "plans", return_value=({}, plan, {probe.dev.CONTROL: plan})), \
+                    patch.object(probe.dev, "cases", return_value=[]), \
+                    patch.object(probe.fixed, "_load", return_value={"source": "same"}), \
+                    patch.object(probe, "validate_checkpoints", return_value=self.c_checkpoints()) as check, \
+                    patch.object(probe, "file_sha256", side_effect=str), \
+                    patch.object(probe, "_check_linux_host"), \
+                    patch.object(probe, "FixedPromptGradients", return_value=scorer), \
+                    patch.object(probe.object02_swap_metrics, "report") as report:
+                probe.main(args)
+            check.assert_called_once_with(paths)
+            dest, saved, _, _ = report.call_args.args
+            self.assertEqual(dest, root / "object02_probe_c" / "n01")
+            self.assertEqual({k: v["epoch"] for k, v in saved["models"].items()},
+                             {"aligned": 29, "C_best": 8, "C_last": 16})
+            dest.mkdir(parents=True)
+            with self.assertRaises(FileExistsError):
+                probe.main(args)
 
     def test_recompute_with_same_actions_and_geometry(self):
         heads = dict.fromkeys(("aligned", "A", "B", "C"))
